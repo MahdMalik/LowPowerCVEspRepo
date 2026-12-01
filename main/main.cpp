@@ -76,6 +76,18 @@ extern const unsigned int g_model_len;
 // to a fixed value (a bit above it) once you know.
 #define TFLM_ARENA_BYTES 0
 
+// Switches for tracking down problems: turn one off at a time and see whether
+// the camera errors ("FB-SIZE: incomplete frame") go away.
+#define ENABLE_POWER_MONITOR 1   // INA226 init + once-per-second logging
+#define ENABLE_INFERENCE     1   // 0 = camera-only: grab frames, no model
+
+// Core assignment (ESP32-S3 has two). Inference gets core 1 to itself; the
+// power logger, LED loop (main task) and watchdog bookkeeping stay on core 0.
+// Also set menuconfig -> Camera configuration -> camera task core to core 0,
+// so the camera driver does not compete with inference on core 1.
+#define MODEL_TASK_CORE   1
+#define HOUSEKEEPING_CORE 0
+
 // Camera byte order for RGB565. The esp32-camera driver normally delivers the
 // high byte first (RRRRRGGG GGGBBBBB). If colors look wrong (red objects look
 // blue, or everything is a green/purple mess), try changing these.
@@ -661,11 +673,16 @@ static void model_task(void *pvParameters)
 
     init_luts();
 
+#if ENABLE_INFERENCE
     if (!model_init()) {
         ESP_LOGE(TAG, "Model setup failed. Inference disabled.");
         vTaskDelete(NULL);
         return;
     }
+#else
+    ESP_LOGW(TAG, "ENABLE_INFERENCE is 0: camera-only mode, no model will run");
+    uint32_t frames = 0;
+#endif
 
     while (1)
     {
@@ -674,6 +691,9 @@ static void model_task(void *pvParameters)
 
         if (fb == NULL) {
             camFailures++;
+            if (camFailures == 1 || camFailures % 100 == 0) {
+                ESP_LOGW(TAG, "Camera frame grab failed (%" PRIu32 " so far)", camFailures);
+            }
             // Never spin here: without a delay a dead camera makes this loop
             // hog the CPU and can trip the task watchdog.
             vTaskDelay(pdMS_TO_TICKS(10));
@@ -682,6 +702,18 @@ static void model_task(void *pvParameters)
 
         // Includes any wait for a new frame, so it is not pure camera work.
         int64_t elapsedCamTime = esp_timer_get_time() - cam_start_time;
+
+#if !ENABLE_INFERENCE
+        esp_camera_fb_return(fb);
+        frames++;
+        if (frames % 30 == 0) {
+            ESP_LOGI(TAG, "Camera-only: %" PRIu32 " frames OK, last grab %.1f ms, "
+                          "grab failures %" PRIu32,
+                     frames, elapsedCamTime / 1000.0, camFailures);
+        }
+        vTaskDelay(1);
+        continue;
+#endif
 
         // Crop the frame to 224x224 and write it into the model input tensor
         int64_t pre_start_time = esp_timer_get_time();
@@ -699,6 +731,8 @@ static void model_task(void *pvParameters)
         }
 
         // Model inference
+        ESP_LOGI(TAG, "Frame captured and preprocessed (%.1f ms). Running inference, "
+                      "this can take a long time in FP32...", elapsedPreTime / 1000.0);
         int64_t model_start_time = esp_timer_get_time();
         TfLiteStatus status = s_interp->Invoke();
         int64_t elapsedModelTime = esp_timer_get_time() - model_start_time;
@@ -751,9 +785,9 @@ extern "C" void app_main(void)
     bool i2c_ok = (shared_i2c_init() == ESP_OK);
 
     // INA226: check communication, then start power logging
-    if (i2c_ok) {
+    if (ENABLE_POWER_MONITOR && i2c_ok) {
         if (ina226_init() == ESP_OK) {
-            BaseType_t ok = xTaskCreate(power_task, "power_task", 4096, NULL, 4, NULL);
+            BaseType_t ok = xTaskCreatePinnedToCore(power_task, "power_task", 4096, NULL, 4, NULL, HOUSEKEEPING_CORE);
             if (ok != pdPASS) {
                 ESP_LOGE(TAG, "Failed to create power task!");
             }
@@ -770,10 +804,10 @@ extern "C" void app_main(void)
     } else {
         // One FP32 inference takes seconds and never yields, so the idle task
         // on its core cannot run and the task watchdog would reset the chip.
-        // Run inference on core 1 and stop watching only that core's idle task.
+        // Run inference on its own core and stop watching only that core's idle task.
         esp_task_wdt_config_t wdt_cfg = {};
         wdt_cfg.timeout_ms = 5000;
-        wdt_cfg.idle_core_mask = (1 << 0);
+        wdt_cfg.idle_core_mask = (1 << HOUSEKEEPING_CORE);
         wdt_cfg.trigger_panic = true;
         esp_err_t wdt_err = esp_task_wdt_reconfigure(&wdt_cfg);
         if (wdt_err != ESP_OK) {
@@ -788,7 +822,7 @@ extern "C" void app_main(void)
             NULL,
             5,
             NULL,
-            1
+            MODEL_TASK_CORE
         );
 
         if (task_created != pdPASS) {
