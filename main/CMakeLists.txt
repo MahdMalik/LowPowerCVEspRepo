@@ -5,4 +5,5 @@ idf_component_register(
         esp32-camera
         esp_driver_gpio
         led_strip
+        esp_timer
 )
