@@ -4,6 +4,7 @@
 #include <math.h>
 
 #include "esp_log.h"
+#include "logger.h"
 #include "esp_timer.h"
 #include "tensorflow/lite/micro/micro_interpreter.h"
 
@@ -66,16 +67,16 @@ esp_err_t Camera::init(I2CBus &bus)
     config.fb_count = CAM_FB_COUNT;
     config.grab_mode = CAMERA_GRAB_LATEST;
 
-    ESP_LOGI(TAG, "Initializing OV7670...");
+    LOGI(LOG_NORMAL, "Initializing OV7670...");
 
     esp_err_t err = esp_camera_init(&config);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Camera initialization failed: %s", esp_err_to_name(err));
+        LOGE(LOG_HIGH, "Camera initialization failed: %s", esp_err_to_name(err));
         return err;
     }
 
     initialized_ = true;
-    ESP_LOGI(TAG, "Camera initialized successfully!");
+    LOGI(LOG_NORMAL, "Camera initialized successfully!");
     return ESP_OK;
 }
 
@@ -90,7 +91,7 @@ bool Camera::getFrame()
     if (fb_ == nullptr) {
         failures_++;
         if (failures_ == 1 || failures_ % 100 == 0) {
-            ESP_LOGW(TAG, "Camera frame grab failed (%" PRIu32 " so far)", failures_);
+            LOGW(LOG_NORMAL, "Camera frame grab failed (%" PRIu32 " so far)", failures_);
         }
         return false;
     }
@@ -131,7 +132,7 @@ bool Camera::frameUsable(size_t out_w, size_t out_h) const
     if (fb_->format != PIXFORMAT_RGB565 ||
         fb_->width < out_w || fb_->height < out_h ||
         fb_->len < (size_t)fb_->width * fb_->height * 2) {
-        ESP_LOGE(TAG, "Unexpected frame: format=%d %ux%u len=%u",
+        LOGE(LOG_HIGH, "Unexpected frame: format=%d %ux%u len=%u",
                  (int)fb_->format, (unsigned)fb_->width, (unsigned)fb_->height,
                  (unsigned)fb_->len);
         return false;

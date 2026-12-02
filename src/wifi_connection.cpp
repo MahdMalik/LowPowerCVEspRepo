@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "esp_log.h"
+#include "logger.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
@@ -30,6 +31,7 @@ esp_err_t WifiConnection::init(int core)
         return ESP_ERR_NO_MEM;
     }
     rxQueue_ = xQueueCreateStatic(WS_RX_QUEUE_LEN, sizeof(WsMessage), rxQueueStorage_, &rxQueueBuf_);
+    sendLock_ = xSemaphoreCreateMutexStatic(&sendLockBuf_);
 
     // Wi-Fi keeps calibration data in NVS.
     esp_err_t err = nvs_flash_init();
@@ -38,19 +40,19 @@ esp_err_t WifiConnection::init(int core)
         err = nvs_flash_init();
     }
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "NVS init failed: %s", esp_err_to_name(err));
+        LOGE(LOG_HIGH, "NVS init failed: %s", esp_err_to_name(err));
         return err;
     }
 
     err = esp_netif_init();
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_netif_init failed: %s", esp_err_to_name(err));
+        LOGE(LOG_HIGH, "esp_netif_init failed: %s", esp_err_to_name(err));
         return err;
     }
 
     err = esp_event_loop_create_default();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {   // INVALID_STATE = already exists
-        ESP_LOGE(TAG, "Event loop init failed: %s", esp_err_to_name(err));
+        LOGE(LOG_HIGH, "Event loop init failed: %s", esp_err_to_name(err));
         return err;
     }
 
@@ -66,14 +68,14 @@ esp_err_t WifiConnection::startAccessPoint()
 {
     esp_netif_t *netif = esp_netif_create_default_wifi_ap();
     if (netif == nullptr) {
-        ESP_LOGE(TAG, "Could not create SoftAP netif");
+        LOGE(LOG_HIGH, "Could not create SoftAP netif");
         return ESP_FAIL;
     }
 
     wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
     esp_err_t err = esp_wifi_init(&init_cfg);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "esp_wifi_init failed: %s", esp_err_to_name(err));
+        LOGE(LOG_HIGH, "esp_wifi_init failed: %s", esp_err_to_name(err));
         return err;
     }
 
@@ -90,7 +92,7 @@ esp_err_t WifiConnection::startAccessPoint()
     ap_cfg.ap.pmf_cfg.required = false;
 
     if (strlen(WIFI_AP_PASSWORD) != 0 && strlen(WIFI_AP_PASSWORD) < 8) {
-        ESP_LOGE(TAG, "WIFI_AP_PASSWORD must be at least 8 characters (or empty for open)");
+        LOGE(LOG_HIGH, "WIFI_AP_PASSWORD must be at least 8 characters (or empty for open)");
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -98,15 +100,15 @@ esp_err_t WifiConnection::startAccessPoint()
     if (err == ESP_OK) err = esp_wifi_set_config(WIFI_IF_AP, &ap_cfg);
     if (err == ESP_OK) err = esp_wifi_start();
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Starting SoftAP failed: %s", esp_err_to_name(err));
+        LOGE(LOG_HIGH, "Starting SoftAP failed: %s", esp_err_to_name(err));
         return err;
     }
 
     esp_netif_ip_info_t ip = {};
     esp_netif_get_ip_info(netif, &ip);
-    ESP_LOGI(TAG, "SoftAP up: SSID \"%s\" (%s), channel %d",
+    LOGI(LOG_NORMAL, "SoftAP up: SSID \"%s\" (%s), channel %d",
              WIFI_AP_SSID, strlen(WIFI_AP_PASSWORD) ? "WPA2" : "open", WIFI_AP_CHANNEL);
-    ESP_LOGI(TAG, "Website URL: ws://" IPSTR ":%d%s", IP2STR(&ip.ip), WS_SERVER_PORT, WS_URI);
+    LOGI(LOG_NORMAL, "Website URL: ws://" IPSTR ":%d%s", IP2STR(&ip.ip), WS_SERVER_PORT, WS_URI);
     return ESP_OK;
 }
 
@@ -128,7 +130,7 @@ esp_err_t WifiConnection::startServer(int core)
 
     esp_err_t err = httpd_start(&server_, &cfg);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "HTTP server start failed: %s", esp_err_to_name(err));
+        LOGE(LOG_HIGH, "HTTP server start failed: %s", esp_err_to_name(err));
         server_ = nullptr;
         return err;
     }
@@ -143,13 +145,13 @@ esp_err_t WifiConnection::startServer(int core)
 
     err = httpd_register_uri_handler(server_, &ws);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Registering %s failed: %s", WS_URI, esp_err_to_name(err));
+        LOGE(LOG_HIGH, "Registering %s failed: %s", WS_URI, esp_err_to_name(err));
         httpd_stop(server_);
         server_ = nullptr;
         return err;
     }
 
-    ESP_LOGI(TAG, "WebSocket server listening on port %d at %s (core %d)",
+    LOGI(LOG_NORMAL, "WebSocket server listening on port %d at %s (core %d)",
              WS_SERVER_PORT, WS_URI, core);
     return ESP_OK;
 }
@@ -158,53 +160,28 @@ esp_err_t WifiConnection::startServer(int core)
 // Client bookkeeping
 // --------------------------------------------------
 
-bool WifiConnection::addClient(int fd)
+bool WifiConnection::isClient(int fd) const
 {
-    bool added = false;
-    taskENTER_CRITICAL(&clientsLock_);
-    for (int &c : clients_) {
-        if (c == fd) { added = true; break; }
-    }
-    if (!added) {
-        for (int &c : clients_) {
-            if (c < 0) { c = fd; added = true; break; }
-        }
-    }
-    taskEXIT_CRITICAL(&clientsLock_);
-    return added;
+    taskENTER_CRITICAL(&clientLock_);
+    const bool yes = (client_ >= 0 && client_ == fd);
+    taskEXIT_CRITICAL(&clientLock_);
+    return yes;
 }
 
-bool WifiConnection::removeClient(int fd)
+int WifiConnection::clientFd() const
 {
-    bool removed = false;
-    taskENTER_CRITICAL(&clientsLock_);
-    for (int &c : clients_) {
-        if (c == fd) { c = -1; removed = true; }
-    }
-    taskEXIT_CRITICAL(&clientsLock_);
-    return removed;
+    taskENTER_CRITICAL(&clientLock_);
+    const int fd = client_;
+    taskEXIT_CRITICAL(&clientLock_);
+    return fd;
 }
 
-bool WifiConnection::hasClient(int fd) const
+bool WifiConnection::connected() const
 {
-    bool found = false;
-    taskENTER_CRITICAL(&clientsLock_);
-    for (int c : clients_) {
-        if (c == fd) found = true;
-    }
-    taskEXIT_CRITICAL(&clientsLock_);
-    return found;
-}
-
-int WifiConnection::clientCount() const
-{
-    int n = 0;
-    taskENTER_CRITICAL(&clientsLock_);
-    for (int c : clients_) {
-        if (c >= 0) n++;
-    }
-    taskEXIT_CRITICAL(&clientsLock_);
-    return n;
+    taskENTER_CRITICAL(&clientLock_);
+    const bool yes = client_ >= 0;
+    taskEXIT_CRITICAL(&clientLock_);
+    return yes;
 }
 
 // --------------------------------------------------
@@ -215,10 +192,10 @@ void WifiConnection::onWifiEvent(void *arg, esp_event_base_t base, int32_t id, v
 {
     if (id == WIFI_EVENT_AP_STACONNECTED) {
         auto *e = (wifi_event_ap_staconnected_t *)data;
-        ESP_LOGI(TAG, "Device joined Wi-Fi: " MACSTR " (aid %d)", MAC2STR(e->mac), e->aid);
+        LOGI(LOG_NORMAL, "Device joined Wi-Fi: " MACSTR " (aid %d)", MAC2STR(e->mac), e->aid);
     } else if (id == WIFI_EVENT_AP_STADISCONNECTED) {
         auto *e = (wifi_event_ap_stadisconnected_t *)data;
-        ESP_LOGI(TAG, "Device left Wi-Fi: " MACSTR " (aid %d)", MAC2STR(e->mac), e->aid);
+        LOGI(LOG_NORMAL, "Device left Wi-Fi: " MACSTR " (aid %d)", MAC2STR(e->mac), e->aid);
     }
 }
 
@@ -230,14 +207,30 @@ esp_err_t WifiConnection::onWsHandshake(httpd_req_t *req)
     auto *self = static_cast<WifiConnection *>(req->user_ctx);
     const int fd = httpd_req_to_sockfd(req);
 
+    int previous;
+    bool accepted;
+    taskENTER_CRITICAL(&self->clientLock_);
+    previous = self->client_;
+    accepted = previous < 0 || previous == fd || WS_NEWEST_CLIENT_WINS;
+    if (accepted) {
+        self->client_ = fd;
+    }
+    taskEXIT_CRITICAL(&self->clientLock_);
+
+    if (!accepted) {
+        LOGW(LOG_LOW, "WebSocket client on fd %d refused: fd %d is already connected", fd, previous);
+        return ESP_FAIL;   // httpd closes this socket
+    }
+
     // httpd's own send does a single send() call, which can stop early on
     // a big payload (camera images are ~150 KB). Swap in one that loops.
     httpd_sess_set_send_override(req->handle, fd, &WifiConnection::sendAll);
 
-    if (self->addClient(fd)) {
-        ESP_LOGI(TAG, "WebSocket client connected (fd %d, %d total)", fd, self->clientCount());
+    if (previous >= 0 && previous != fd) {
+        LOGI(LOG_NORMAL, "WebSocket client connected (fd %d), replacing fd %d", fd, previous);
+        httpd_sess_trigger_close(req->handle, previous);
     } else {
-        ESP_LOGW(TAG, "WebSocket client connected (fd %d) but the client table is full", fd);
+        LOGI(LOG_NORMAL, "WebSocket client connected (fd %d)", fd);
     }
     return ESP_OK;
 }
@@ -248,21 +241,26 @@ esp_err_t WifiConnection::onWsRequest(httpd_req_t *req)
     auto *self = static_cast<WifiConnection *>(req->user_ctx);
     const int fd = httpd_req_to_sockfd(req);
 
-    // Safety net in case the handshake callback did not run for this socket.
-    if (!self->hasClient(fd)) {
-        onWsHandshake(req);
+    // Only the current client is listened to. A frame from another socket is
+    // either the old client being replaced (just close it) or, if nobody is
+    // connected, a socket whose handshake callback did not run (adopt it).
+    if (!self->isClient(fd)) {
+        if (self->connected() || onWsHandshake(req) != ESP_OK) {
+            LOGW(LOG_LOW, "fd %d: not the current client, closing", fd);
+            return ESP_FAIL;
+        }
     }
 
     // First read only the header to learn the length.
     httpd_ws_frame_t frame = {};
     esp_err_t err = httpd_ws_recv_frame(req, &frame, 0);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "fd %d: reading frame header failed: %s", fd, esp_err_to_name(err));
+        LOGW(LOG_NORMAL, "fd %d: reading frame header failed: %s", fd, esp_err_to_name(err));
         return err;
     }
 
     if (frame.len > WS_MAX_RX_BYTES) {
-        ESP_LOGW(TAG, "fd %d: %u-byte frame is over WS_MAX_RX_BYTES, closing",
+        LOGW(LOG_NORMAL, "fd %d: %u-byte frame is over WS_MAX_RX_BYTES, closing",
                  fd, (unsigned)frame.len);
         return ESP_FAIL;   // httpd closes the socket
     }
@@ -276,14 +274,14 @@ esp_err_t WifiConnection::onWsRequest(httpd_req_t *req)
         frame.payload = buf;
         err = httpd_ws_recv_frame(req, &frame, frame.len);
         if (err != ESP_OK) {
-            ESP_LOGW(TAG, "fd %d: reading frame failed: %s", fd, esp_err_to_name(err));
+            LOGW(LOG_NORMAL, "fd %d: reading frame failed: %s", fd, esp_err_to_name(err));
             free(buf);
             return err;
         }
     }
 
     if (frame.type != HTTPD_WS_TYPE_BINARY) {
-        ESP_LOGW(TAG, "fd %d: ignoring %s frame (%u bytes); the protocol is binary MessagePack",
+        LOGW(LOG_NORMAL, "fd %d: ignoring %s frame (%u bytes); the protocol is binary MessagePack",
                  fd, frame.type == HTTPD_WS_TYPE_TEXT ? "text" : "non-binary", (unsigned)frame.len);
         free(buf);
         return ESP_OK;
@@ -299,7 +297,7 @@ esp_err_t WifiConnection::onWsRequest(httpd_req_t *req)
     free(buf);
 
     if (xQueueSend(self->rxQueue_, &msg, 0) != pdTRUE) {
-        ESP_LOGW(TAG, "fd %d: busy, %u queued requests already; dropping this one",
+        LOGW(LOG_NORMAL, "fd %d: busy, %u queued requests already; dropping this one",
                  fd, (unsigned)WS_RX_QUEUE_LEN);
     }
     return ESP_OK;
@@ -316,7 +314,7 @@ bool WifiConnection::receive(WsMessage *out, TickType_t wait)
 
 esp_err_t WifiConnection::send(int fd, const uint8_t *data, size_t len)
 {
-    if (server_ == nullptr || !hasClient(fd)) {
+    if (server_ == nullptr || !isClient(fd)) {
         return ESP_ERR_INVALID_STATE;   // client went away
     }
 
@@ -326,9 +324,13 @@ esp_err_t WifiConnection::send(int fd, const uint8_t *data, size_t len)
     frame.payload = (uint8_t *)data;
     frame.len = len;
 
+    // The header and payload are separate socket writes; without the lock a
+    // log sent from another task could land in the middle of an image.
+    xSemaphoreTake(sendLock_, portMAX_DELAY);
     esp_err_t err = httpd_ws_send_frame_async(server_, fd, &frame);
+    xSemaphoreGive(sendLock_);
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "fd %d: sending %u bytes failed: %s", fd, (unsigned)len, esp_err_to_name(err));
+        LOGW(LOG_LOW, "fd %d: sending %u bytes failed: %s", fd, (unsigned)len, esp_err_to_name(err));
     }
     return err;
 }
@@ -356,8 +358,16 @@ int WifiConnection::sendAll(httpd_handle_t hd, int sockfd, const char *buf, size
 void WifiConnection::onSocketClose(httpd_handle_t hd, int sockfd)
 {
     auto *self = static_cast<WifiConnection *>(httpd_get_global_user_ctx(hd));
-    if (self != nullptr && self->removeClient(sockfd)) {
-        ESP_LOGI(TAG, "WebSocket client disconnected (fd %d, %d left)", sockfd, self->clientCount());
+    if (self != nullptr) {
+        taskENTER_CRITICAL(&self->clientLock_);
+        const bool was_client = self->client_ == sockfd;
+        if (was_client) {
+            self->client_ = -1;
+        }
+        taskEXIT_CRITICAL(&self->clientLock_);
+        if (was_client) {
+            LOGI(LOG_NORMAL, "WebSocket client disconnected (fd %d)", sockfd);
+        }
     }
     close(sockfd);
 }

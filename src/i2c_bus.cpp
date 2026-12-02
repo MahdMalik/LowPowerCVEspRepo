@@ -1,6 +1,7 @@
 #include "i2c_bus.h"
 
 #include "esp_log.h"
+#include "logger.h"
 
 static const char *TAG = "i2c_bus";
 
@@ -18,7 +19,7 @@ esp_err_t I2CBus::init()
 
     esp_err_t err = i2c_new_master_bus(&bus_cfg, &handle_);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "I2C bus init failed: %s", esp_err_to_name(err));
+        LOGE(LOG_HIGH, "I2C bus init failed: %s", esp_err_to_name(err));
         handle_ = nullptr;
     }
     return err;

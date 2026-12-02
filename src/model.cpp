@@ -9,6 +9,7 @@
 #include "freertos/task.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "logger.h"
 #include "esp_timer.h"
 
 #include "tensorflow/lite/micro/flatbuffer_utils.h"
@@ -63,7 +64,7 @@ bool Model::init(int core, int priority, uint32_t stack_bytes)
                                             this, priority, &worker_, core);
     if (ok != pdPASS) {
         worker_ = nullptr;
-        ESP_LOGE(TAG, "Failed to create inference worker task!");
+        LOGE(LOG_HIGH, "Failed to create inference worker task!");
         return false;
     }
 
@@ -78,12 +79,12 @@ bool Model::setupInterpreter()
     const tflite::Model *model = tflite::GetModel(g_model);
 
     if (model->version() != TFLITE_SCHEMA_VERSION) {
-        ESP_LOGE(TAG, "Model schema version %" PRIu32 " != supported %d",
+        LOGE(LOG_HIGH, "Model schema version %" PRIu32 " != supported %d",
                  (uint32_t)model->version(), TFLITE_SCHEMA_VERSION);
         return false;
     }
 
-    ESP_LOGI(TAG, "Model: %u bytes in flash", g_model_len);
+    LOGI(LOG_NORMAL, "Model: %u bytes in flash", g_model_len);
 
     size_t arena_size = TFLM_ARENA_BYTES;
 
@@ -92,7 +93,7 @@ bool Model::setupInterpreter()
         const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
 
         if (largest <= headroom) {
-            ESP_LOGE(TAG, "Not enough free PSRAM for a tensor arena (largest block %u)",
+            LOGE(LOG_HIGH, "Not enough free PSRAM for a tensor arena (largest block %u)",
                      (unsigned)largest);
             return false;
         }
@@ -103,7 +104,7 @@ bool Model::setupInterpreter()
         16, arena_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
     if (arena == nullptr) {
-        ESP_LOGE(TAG, "Could not allocate %u-byte tensor arena in PSRAM", (unsigned)arena_size);
+        LOGE(LOG_HIGH, "Could not allocate %u-byte tensor arena in PSRAM", (unsigned)arena_size);
         return false;
     }
 
@@ -115,7 +116,7 @@ bool Model::setupInterpreter()
     // Allocated once and never freed: the interpreter keeps pointers into it.
     auto *resolver = new (std::nothrow) tflite::MicroMutableOpResolver<MODEL_MAX_OPS>();
     if (resolver == nullptr) {
-        ESP_LOGE(TAG, "Could not allocate op resolver");
+        LOGE(LOG_HIGH, "Could not allocate op resolver");
         heap_caps_free(arena);
         return false;
     }
@@ -149,23 +150,23 @@ bool Model::setupInterpreter()
     // arena is split, so we can report activation vs. persistent memory.
     auto *interp = new (std::nothrow) tflite::RecordingMicroInterpreter(model, *resolver, arena, arena_size);
     if (interp == nullptr) {
-        ESP_LOGE(TAG, "Could not allocate interpreter");
+        LOGE(LOG_HIGH, "Could not allocate interpreter");
         return false;
     }
 
     if (interp->AllocateTensors() != kTfLiteOk) {
         // The TFLM log lines just above name the op or tensor that failed.
-        ESP_LOGE(TAG, "AllocateTensors() failed (arena %u bytes)", (unsigned)arena_size);
+        LOGE(LOG_HIGH, "AllocateTensors() failed (arena %u bytes)", (unsigned)arena_size);
         return false;
     }
 
-    ESP_LOGI(TAG, "Tensor arena: %u bytes used of %u",
+    LOGI(LOG_NORMAL, "Tensor arena: %u bytes used of %u",
              (unsigned)interp->arena_used_bytes(), (unsigned)arena_size);
 
     const auto *arena_alloc = interp->GetMicroAllocator().GetSimpleMemoryAllocator();
     activationBytes_ = arena_alloc->GetNonPersistentUsedBytes();
     persistentBytes_ = arena_alloc->GetPersistentUsedBytes();
-    ESP_LOGI(TAG, "Peak activation memory: %u bytes (%.1f KB) | persistent: %u bytes (%.1f KB)",
+    LOGI(LOG_NORMAL, "Peak activation memory: %u bytes (%.1f KB) | persistent: %u bytes (%.1f KB)",
              (unsigned)activationBytes_, activationBytes_ / 1024.0,
              (unsigned)persistentBytes_, persistentBytes_ / 1024.0);
     printPeakMemory(model);
@@ -181,19 +182,19 @@ bool Model::setupInterpreter()
         input->dims->data[3] == MODEL_INPUT_C;
 
     if (!dims_ok) {
-        ESP_LOGE(TAG, "Unexpected input shape (rank %d); expected [1,%d,%d,%d]",
+        LOGE(LOG_HIGH, "Unexpected input shape (rank %d); expected [1,%d,%d,%d]",
                  input->dims->size, MODEL_INPUT_H, MODEL_INPUT_W, MODEL_INPUT_C);
         return false;
     }
 
     if (input->type != kTfLiteFloat32 && input->type != kTfLiteInt8) {
-        ESP_LOGE(TAG, "Unsupported input type %d (only float32 and int8 handled)",
+        LOGE(LOG_HIGH, "Unsupported input type %d (only float32 and int8 handled)",
                  (int)input->type);
         return false;
     }
 
     if (output->type != kTfLiteFloat32 && output->type != kTfLiteInt8) {
-        ESP_LOGE(TAG, "Unsupported output type %d (only float32 and int8 handled)",
+        LOGE(LOG_HIGH, "Unsupported output type %d (only float32 and int8 handled)",
                  (int)output->type);
         return false;
     }
@@ -201,7 +202,7 @@ bool Model::setupInterpreter()
     const size_t elem = (output->type == kTfLiteFloat32) ? sizeof(float) : sizeof(int8_t);
     size_t count = output->bytes / elem;
     if (count != MODEL_OUTPUT_COUNT) {
-        ESP_LOGW(TAG, "Model has %u outputs, MODEL_OUTPUT_COUNT is %d; keeping the first %u",
+        LOGW(LOG_NORMAL, "Model has %u outputs, MODEL_OUTPUT_COUNT is %d; keeping the first %u",
                  (unsigned)count, MODEL_OUTPUT_COUNT,
                  (unsigned)(count < MODEL_OUTPUT_COUNT ? count : MODEL_OUTPUT_COUNT));
         if (count > MODEL_OUTPUT_COUNT) {
@@ -209,7 +210,7 @@ bool Model::setupInterpreter()
         }
     }
 
-    ESP_LOGI(TAG, "Input type %d, output type %d, %u outputs",
+    LOGI(LOG_NORMAL, "Input type %d, output type %d, %u outputs",
              (int)input->type, (int)output->type, (unsigned)count);
 
     input_ = input;
@@ -343,7 +344,7 @@ void Model::logResult(const ModelResult &r) const
                  r.invoke_energy_mj, r.invoke_avg_power_mw);
     }
 
-    ESP_LOGI(TAG,
+    LOGI(LOG_NORMAL,
              "Frame %" PRIu32 " | Cam: %.1f ms | Pre: %.1f ms | Model: %.1f ms%s | "
              "Act mem: %.1f KB | Cam fails: %" PRIu32 " | Model fails: %" PRIu32
              " | Out[0..1]: %.2f %.2f%s",
@@ -423,7 +424,7 @@ void Model::printPeakMemory(const tflite::Model *model) const
     size_t *bytes = (size_t *)malloc(n * sizeof(size_t));
     int *live = (int *)malloc(n * sizeof(int));
     if (!first || !last || !bytes || !live) {
-        ESP_LOGW(TAG, "Not enough memory for the peak memory report");
+        LOGW(LOG_NORMAL, "Not enough memory for the peak memory report");
         free(first); free(last); free(bytes); free(live);
         return;
     }
@@ -493,7 +494,7 @@ void Model::printPeakMemory(const tflite::Model *model) const
             if (bytes[t] && first[t] <= i && i <= last[t]) sum += bytes[t];
         }
 #if MODEL_PRINT_MEMORY_TIMELINE
-        ESP_LOGI(TAG, "  op %3d %-22s live %8u B", i, op_name(model, ops->Get(i)), (unsigned)sum);
+        LOGI(LOG_LOW, "  op %3d %-22s live %8u B", i, op_name(model, ops->Get(i)), (unsigned)sum);
 #endif
         if (sum > peak_bytes) {
             peak_bytes = sum;
@@ -516,7 +517,7 @@ void Model::printPeakMemory(const tflite::Model *model) const
         live[b + 1] = v;
     }
 
-    ESP_LOGI(TAG, "Peak tensor memory: %u bytes (%.1f KB) at op %d of %d (%s), %d tensors alive:",
+    LOGI(LOG_NORMAL, "Peak tensor memory: %u bytes (%.1f KB) at op %d of %d (%s), %d tensors alive:",
              (unsigned)peak_bytes, peak_bytes / 1024.0, peak_op, nops,
              op_name(model, ops->Get(peak_op)), nlive);
 
@@ -534,7 +535,7 @@ void Model::printPeakMemory(const tflite::Model *model) const
         }
         snprintf(shape + pos, sizeof(shape) - pos, "]");
 
-        ESP_LOGI(TAG, "  %9u B %5.1f%%  %-20s %-8s ops %d-%d  #%d %s",
+        LOGI(LOG_NORMAL, "  %9u B %5.1f%%  %-20s %-8s ops %d-%d  #%d %s",
                  (unsigned)bytes[idx], peak_bytes ? 100.0 * bytes[idx] / peak_bytes : 0.0,
                  shape, tflite::EnumNameTensorType(t->type()), first[idx], last[idx], idx,
                  t->name() ? t->name()->c_str() : "");

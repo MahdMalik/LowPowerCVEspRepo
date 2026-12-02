@@ -4,6 +4,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "logger.h"
 #include "esp_timer.h"
 
 #include "camera.h"
@@ -24,7 +25,7 @@ esp_err_t MessageHandler::init()
     }
     tx_ = (uint8_t *)heap_caps_malloc(MSG_TX_BUFFER_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (tx_ == nullptr) {
-        ESP_LOGE(TAG, "Could not allocate the %u-byte send buffer in PSRAM",
+        LOGE(LOG_HIGH, "Could not allocate the %u-byte send buffer in PSRAM",
                  (unsigned)MSG_TX_BUFFER_BYTES);
         return ESP_ERR_NO_MEM;
     }
@@ -40,22 +41,22 @@ void MessageHandler::waitAndHandle()
 
     uint32_t type = 0;
     if (!msgpack_map_get_uint(msg.data, msg.len, "t", &type)) {
-        ESP_LOGW(TAG, "fd %d: %u-byte message is not a MessagePack map with an integer \"t\"",
+        LOGW(LOG_NORMAL, "fd %d: %u-byte message is not a MessagePack map with an integer \"t\"",
                  msg.fd, (unsigned)msg.len);
         return;
     }
 
     switch (type) {
     case MSG_GET_CAMERA_FRAME:
-        ESP_LOGI(TAG, "fd %d: GET_CAMERA_FRAME", msg.fd);
+        LOGI(LOG_LOW, "fd %d: GET_CAMERA_FRAME", msg.fd);
         handleGetCameraFrame(msg.fd);
         break;
     case MSG_GET_MODEL_INFERENCE:
-        ESP_LOGI(TAG, "fd %d: GET_MODEL_INFERENCE", msg.fd);
+        LOGI(LOG_LOW, "fd %d: GET_MODEL_INFERENCE", msg.fd);
         handleGetModelInference(msg.fd);
         break;
     default:
-        ESP_LOGW(TAG, "fd %d: unknown message type %" PRIu32, msg.fd, type);
+        LOGW(LOG_NORMAL, "fd %d: unknown message type %" PRIu32, msg.fd, type);
         break;
     }
 }
@@ -64,11 +65,11 @@ void MessageHandler::waitAndHandle()
 void MessageHandler::handleGetCameraFrame(int fd)
 {
     if (!camera_.ready()) {
-        ESP_LOGW(TAG, "Camera is not initialized; no reply");
+        LOGW(LOG_NORMAL, "Camera is not initialized; no reply");
         return;
     }
     if (!camera_.getFrame()) {
-        ESP_LOGW(TAG, "Camera gave no frame; no reply");
+        LOGW(LOG_NORMAL, "Camera gave no frame; no reply");
         return;
     }
 
@@ -86,11 +87,11 @@ void MessageHandler::handleGetCameraFrame(int fd)
     camera_.releaseFrame();
 
     if (!ok || !w.ok()) {
-        ESP_LOGW(TAG, "Could not build CAMERA_FRAME; no reply");
+        LOGW(LOG_NORMAL, "Could not build CAMERA_FRAME; no reply");
         return;
     }
 
-    ESP_LOGI(TAG, "Camera frame %dx%d | Cam: %.1f ms | Crop: %.1f ms | Cam fails: %" PRIu32,
+    LOGI(LOG_NORMAL, "Camera frame %dx%d | Cam: %.1f ms | Crop: %.1f ms | Cam fails: %" PRIu32,
              MSG_IMAGE_DIM, MSG_IMAGE_DIM, camera_.lastGrabUs() / 1000.0, copy_us / 1000.0,
              camera_.failures());
     send(fd, w.size(), "CAMERA_FRAME");
@@ -101,11 +102,11 @@ void MessageHandler::handleGetCameraFrame(int fd)
 void MessageHandler::handleGetModelInference(int fd)
 {
     if (!model_.ready()) {
-        ESP_LOGW(TAG, "Model is not loaded (ENABLE_INFERENCE off or setup failed); no reply");
+        LOGW(LOG_NORMAL, "Model is not loaded (ENABLE_INFERENCE off or setup failed); no reply");
         return;
     }
     if (!camera_.getFrame()) {
-        ESP_LOGW(TAG, "Camera gave no frame; no reply");
+        LOGW(LOG_NORMAL, "Camera gave no frame; no reply");
         return;
     }
 
@@ -121,7 +122,7 @@ void MessageHandler::handleGetModelInference(int fd)
     // back to the camera driver as soon as it is preprocessed.
     if (img == nullptr || !camera_.copyCropRgb888(img, MSG_IMAGE_DIM, MSG_IMAGE_DIM)) {
         camera_.releaseFrame();
-        ESP_LOGW(TAG, "Could not copy the image; no reply");
+        LOGW(LOG_NORMAL, "Could not copy the image; no reply");
         return;
     }
 
@@ -129,7 +130,7 @@ void MessageHandler::handleGetModelInference(int fd)
     model_.logResult(r);
 
     if (!r.ok) {
-        ESP_LOGW(TAG, "Inference failed; no reply");
+        LOGW(LOG_NORMAL, "Inference failed; no reply");
         return;
     }
 
@@ -142,7 +143,7 @@ void MessageHandler::handleGetModelInference(int fd)
     }
 
     if (!w.ok()) {
-        ESP_LOGW(TAG, "MODEL_INFERENCE did not fit in the send buffer; no reply");
+        LOGW(LOG_NORMAL, "MODEL_INFERENCE did not fit in the send buffer; no reply");
         return;
     }
     send(fd, w.size(), "MODEL_INFERENCE");
@@ -155,10 +156,10 @@ void MessageHandler::send(int fd, size_t len, const char *what)
     const int64_t send_us = esp_timer_get_time() - t0;
 
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "fd %d: sent %s, %u bytes in %.1f ms", fd, what, (unsigned)len, send_us / 1000.0);
+        LOGI(LOG_LOW, "fd %d: sent %s, %u bytes in %.1f ms", fd, what, (unsigned)len, send_us / 1000.0);
     } else if (err == ESP_ERR_INVALID_STATE) {
-        ESP_LOGW(TAG, "fd %d: client disconnected, %s not sent", fd, what);
+        LOGW(LOG_LOW, "fd %d: client disconnected, %s not sent", fd, what);
     } else {
-        ESP_LOGW(TAG, "fd %d: sending %s failed: %s", fd, what, esp_err_to_name(err));
+        LOGW(LOG_LOW, "fd %d: sending %s failed: %s", fd, what, esp_err_to_name(err));
     }
 }

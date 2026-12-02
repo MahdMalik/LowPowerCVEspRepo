@@ -9,6 +9,7 @@ idf_component_register(
         "wifi_connection.cpp"
         "msgpack_lite.cpp"
         "message_handler.cpp"
+        "logger.cpp"
         "baseline_model_data.cpp"
     INCLUDE_DIRS "../include"
     REQUIRES

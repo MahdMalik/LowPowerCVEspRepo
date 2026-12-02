@@ -23,17 +23,21 @@ class Camera;
 //   esp -> website   { t: 101, dim, fmt, img }    CAMERA_FRAME
 //                    { t: 102, dim, fmt, img,     MODEL_INFERENCE
 //                      res: [[x, y] x 21] }
+//                    { t: 103, lvl, msg }         SERIAL_LOG
 //
 //   dim  side of the square image (the center crop the model sees)
 //   fmt  "rgb888": img is dim*dim*3 bytes, R,G,B per pixel, row by row
 //   img  MessagePack bin
 //   res  model outputs as float32 [x, y] pairs
+//   lvl  log level: "E", "W", "I" (also "D", "V")
+//   msg  log text, "tag: message" (what serial would show after the timestamp)
 enum MsgType : uint32_t {
     MSG_GET_CAMERA_FRAME    = 1,
     MSG_GET_MODEL_INFERENCE = 2,
 
     MSG_CAMERA_FRAME        = 101,
     MSG_MODEL_INFERENCE     = 102,
+    MSG_SERIAL_LOG          = 103,   // sent by Logger, see logger.h
 };
 
 static_assert(MODEL_INPUT_W == MODEL_INPUT_H, "the protocol sends square images (one dim)");

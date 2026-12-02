@@ -2,6 +2,7 @@
 
 #include "driver/gpio.h"
 #include "esp_log.h"
+#include "logger.h"
 
 static const char *TAG = "led";
 
@@ -9,7 +10,7 @@ static const char *TAG = "led";
 
 void StatusLed::init()
 {
-    ESP_LOGI(TAG, "Example configured to blink addressable LED!");
+    LOGI(LOG_NORMAL, "Example configured to blink addressable LED!");
 
     led_strip_config_t strip_config = {};
     strip_config.strip_gpio_num = BLINK_GPIO;
@@ -47,7 +48,7 @@ void StatusLed::set(bool on)
 
 void StatusLed::init()
 {
-    ESP_LOGI(TAG, "Example configured to blink GPIO LED!");
+    LOGI(LOG_NORMAL, "Example configured to blink GPIO LED!");
     gpio_reset_pin((gpio_num_t)BLINK_GPIO);
     gpio_set_direction((gpio_num_t)BLINK_GPIO, GPIO_MODE_OUTPUT);
 }
@@ -71,7 +72,7 @@ esp_err_t StatusLed::startBlinkTask(int core, int priority, uint32_t stack_bytes
                                             this, priority, &task_, core);
     if (ok != pdPASS) {
         task_ = nullptr;
-        ESP_LOGE(TAG, "Failed to create blink task!");
+        LOGE(LOG_HIGH, "Failed to create blink task!");
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;

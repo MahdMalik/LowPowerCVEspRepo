@@ -27,6 +27,7 @@ Tasks:
 #include "freertos/task.h"
 
 #include "esp_log.h"
+#include "logger.h"
 #include "esp_err.h"
 #include "esp_heap_caps.h"
 #include "esp_task_wdt.h"
@@ -71,15 +72,15 @@ static void frame_task(void *pvParameters)
     // Starts the inference worker on core 1 and blocks until the model is
     // loaded. Also prints the peak activation memory report.
     if (!s_model.init(MODEL_TASK_CORE, INFERENCE_TASK_PRIO, INFERENCE_TASK_STACK)) {
-        ESP_LOGE(TAG, "Model setup failed. Inference disabled.");
+        LOGE(LOG_HIGH, "Model setup failed. Inference disabled.");
     }
 #else
-    ESP_LOGW(TAG, "ENABLE_INFERENCE is 0: no model will run");
+    LOGW(LOG_NORMAL, "ENABLE_INFERENCE is 0: no model will run");
 #endif
 
     // Normal mode: do nothing until the website asks.
     if (s_handler.ready()) {
-        ESP_LOGI(TAG, "Waiting for requests from the website");
+        LOGI(LOG_NORMAL, "Waiting for requests from the website");
         while (true) {
             s_handler.waitAndHandle();
         }
@@ -87,7 +88,7 @@ static void frame_task(void *pvParameters)
 
     // No website link (ENABLE_WIFI off or setup failed): run continuously,
     // as before, so the board can still be benchmarked on its own.
-    ESP_LOGW(TAG, "No website link: running %s continuously",
+    LOGW(LOG_NORMAL, "No website link: running %s continuously",
              s_model.ready() ? "inference" : "the camera");
     char power_str[96];
     uint32_t frames = 0;
@@ -112,7 +113,7 @@ static void frame_task(void *pvParameters)
 
             if (frames % 30 == 0) {
                 log_power_suffix(power_str, sizeof(power_str));
-                ESP_LOGI(TAG, "Camera-only: %" PRIu32 " frames OK, last grab %.1f ms, "
+                LOGI(LOG_LOW, "Camera-only: %" PRIu32 " frames OK, last grab %.1f ms, "
                               "grab failures %" PRIu32 "%s",
                          frames, s_camera.lastGrabUs() / 1000.0, s_camera.failures(), power_str);
             }
@@ -133,11 +134,11 @@ extern "C" void app_main(void)
     // Check PSRAM
     size_t psram_total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
     size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-    ESP_LOGI(TAG, "PSRAM total: %u bytes", (unsigned)psram_total);
-    ESP_LOGI(TAG, "PSRAM free: %u bytes", (unsigned)psram_free);
+    LOGI(LOG_NORMAL, "PSRAM total: %u bytes", (unsigned)psram_total);
+    LOGI(LOG_NORMAL, "PSRAM free: %u bytes", (unsigned)psram_free);
 
     if (psram_total == 0) {
-        ESP_LOGE(TAG, "PSRAM unavailable!");
+        LOGE(LOG_HIGH, "PSRAM unavailable!");
         s_led.startBlinkTask(HOUSEKEEPING_CORE, BLINK_TASK_PRIO, BLINK_TASK_STACK);
         return;
     }
@@ -147,9 +148,11 @@ extern "C" void app_main(void)
     // the rest; the frame task then runs continuously instead.
     if (ENABLE_WIFI) {
         if (s_wifi.init(HOUSEKEEPING_CORE) != ESP_OK) {
-            ESP_LOGE(TAG, "Wi-Fi setup failed. Continuing without the website link.");
+            LOGE(LOG_HIGH, "Wi-Fi setup failed. Continuing without the website link.");
         } else if (s_handler.init() != ESP_OK) {
-            ESP_LOGE(TAG, "Message handler setup failed. Continuing without the website link.");
+            LOGE(LOG_HIGH, "Message handler setup failed. Continuing without the website link.");
+        } else if (Logger::init(s_wifi, HOUSEKEEPING_CORE) != ESP_OK) {
+            LOGE(LOG_HIGH, "Logger setup failed. Logs stay on serial.");
         }
     }
 
@@ -161,7 +164,7 @@ extern "C" void app_main(void)
         if (s_power.init(s_i2c) == ESP_OK) {
             s_power.start(HOUSEKEEPING_CORE, POWER_TASK_PRIO, POWER_TASK_STACK);
         } else {
-            ESP_LOGE(TAG, "INA226 setup failed. Continuing without power monitoring.");
+            LOGE(LOG_HIGH, "INA226 setup failed. Continuing without power monitoring.");
         }
     }
 
@@ -169,7 +172,7 @@ extern "C" void app_main(void)
     esp_err_t err = i2c_ok ? s_camera.init(s_i2c) : ESP_FAIL;
 
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Camera setup failed. LED will continue blinking.");
+        LOGE(LOG_HIGH, "Camera setup failed. LED will continue blinking.");
     } else {
         // One FP32 inference takes seconds and never yields, so the idle task
         // on its core cannot run and the task watchdog would reset the chip.
@@ -180,7 +183,7 @@ extern "C" void app_main(void)
         wdt_cfg.trigger_panic = true;
         esp_err_t wdt_err = esp_task_wdt_reconfigure(&wdt_cfg);
         if (wdt_err != ESP_OK) {
-            ESP_LOGW(TAG, "Could not relax task watchdog: %s", esp_err_to_name(wdt_err));
+            LOGW(LOG_NORMAL, "Could not relax task watchdog: %s", esp_err_to_name(wdt_err));
         }
 
         BaseType_t task_created = xTaskCreatePinnedToCore(
@@ -188,7 +191,7 @@ extern "C" void app_main(void)
             FRAME_TASK_PRIO, NULL, HOUSEKEEPING_CORE);
 
         if (task_created != pdPASS) {
-            ESP_LOGE(TAG, "Failed to create frame task!");
+            LOGE(LOG_HIGH, "Failed to create frame task!");
         }
     }
 
@@ -204,7 +207,7 @@ extern "C" void app_main(void)
         }
         PowerSample p = s_power.getData();
         if (p.valid) {
-            ESP_LOGI(TAG,
+            LOGI(LOG_LOW,
                      "INA226 | Bus: %.3f V | Shunt: %.3f mV | Current: %.2f mA | Power: %.1f mW | "
                      "Energy: %.1f mJ | Samples: %" PRIu32 " | Read errors: %" PRIu32,
                      p.bus_v, p.shunt_mv, p.current_ma, p.power_mw,

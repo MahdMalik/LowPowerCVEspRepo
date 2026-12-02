@@ -3,6 +3,7 @@
 #include <inttypes.h>
 
 #include "esp_log.h"
+#include "logger.h"
 #include "esp_timer.h"
 
 #include "i2c_bus.h"
@@ -42,14 +43,14 @@ esp_err_t PowerMonitor::init(I2CBus &bus)
     int found_addr = -1;
     for (int addr = INA226_ADDR_FIRST; addr <= INA226_ADDR_LAST; addr++) {
         if (i2c_master_probe(bus.handle(), addr, 50) == ESP_OK) {
-            ESP_LOGI(TAG, "INA226: device answered at 0x%02X", addr);
+            LOGI(LOG_NORMAL, "INA226: device answered at 0x%02X", addr);
             found_addr = addr;
             break;
         }
     }
 
     if (found_addr < 0) {
-        ESP_LOGE(TAG, "INA226: no device in 0x40-0x4F. Check SDA/SCL, VCC, GND and pull-ups.");
+        LOGE(LOG_HIGH, "INA226: no device in 0x40-0x4F. Check SDA/SCL, VCC, GND and pull-ups.");
         return ESP_ERR_NOT_FOUND;
     }
 
@@ -60,7 +61,7 @@ esp_err_t PowerMonitor::init(I2CBus &bus)
 
     esp_err_t err = i2c_master_bus_add_device(bus.handle(), &dev_cfg, &dev_);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "INA226: add device failed: %s", esp_err_to_name(err));
+        LOGE(LOG_HIGH, "INA226: add device failed: %s", esp_err_to_name(err));
         return err;
     }
 
@@ -71,15 +72,15 @@ esp_err_t PowerMonitor::init(I2CBus &bus)
         err = readReg(INA226_REG_DIE_ID, &die);
     }
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "INA226: ID read failed: %s", esp_err_to_name(err));
+        LOGE(LOG_HIGH, "INA226: ID read failed: %s", esp_err_to_name(err));
         return err;
     }
 
-    ESP_LOGI(TAG, "INA226: manufacturer ID = 0x%04X (expect 0x5449), die ID = 0x%04X (expect 0x2260)",
+    LOGI(LOG_NORMAL, "INA226: manufacturer ID = 0x%04X (expect 0x5449), die ID = 0x%04X (expect 0x2260)",
              mfr, die);
 
     if (mfr != 0x5449) {
-        ESP_LOGE(TAG, "INA226: unexpected manufacturer ID, not talking to an INA226?");
+        LOGE(LOG_HIGH, "INA226: unexpected manufacturer ID, not talking to an INA226?");
         return ESP_ERR_INVALID_RESPONSE;
     }
 
@@ -90,11 +91,11 @@ esp_err_t PowerMonitor::init(I2CBus &bus)
     uint16_t cal_readback = 0;
     err = readReg(INA226_REG_CALIB, &cal_readback);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "INA226: calibration readback failed: %s", esp_err_to_name(err));
+        LOGE(LOG_HIGH, "INA226: calibration readback failed: %s", esp_err_to_name(err));
         return err;
     }
 
-    ESP_LOGI(TAG, "INA226: calibration wrote 0x%04X, read back 0x%04X %s",
+    LOGI(LOG_NORMAL, "INA226: calibration wrote 0x%04X, read back 0x%04X %s",
              INA226_CAL_VALUE, cal_readback,
              cal_readback == INA226_CAL_VALUE ? "(OK)" : "(MISMATCH)");
 
@@ -135,7 +136,7 @@ esp_err_t PowerMonitor::start(int core, int priority, uint32_t stack_bytes)
                                             this, priority, &task_, core);
     if (ok != pdPASS) {
         task_ = nullptr;
-        ESP_LOGE(TAG, "Failed to create power task!");
+        LOGE(LOG_HIGH, "Failed to create power task!");
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
@@ -176,7 +177,7 @@ void PowerMonitor::taskLoop()
         } else {
             state.error_count++;
             if (state.error_count == 1 || state.error_count % 100 == 0) {
-                ESP_LOGE(TAG, "INA226 read failed (%" PRIu32 " so far)", state.error_count);
+                LOGE(LOG_HIGH, "INA226 read failed (%" PRIu32 " so far)", state.error_count);
             }
         }
 

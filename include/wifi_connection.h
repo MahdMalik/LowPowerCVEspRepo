@@ -4,6 +4,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "esp_err.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
@@ -31,8 +32,14 @@
 #define WS_RX_QUEUE_LEN     4
 // How long one outgoing message may take to send before giving up.
 #define WS_SEND_TIMEOUT_S   10
-// How many WebSocket clients are tracked at once.
-#define WS_MAX_CLIENTS      4
+// Only one website connection at a time. When a second one connects:
+//   1 = the new one replaces the old one (the old socket is closed)
+//   0 = the new one is refused until the current one disconnects
+// 1 copes better with Next.js dev mode, which connects, disconnects and
+// reconnects on every page load, and with a laptop that vanished without
+// closing its socket (that would otherwise hold the slot until keep-alive
+// gives up, about 20 s).
+#define WS_NEWEST_CLIENT_WINS 0
 
 // One incoming WebSocket frame, as queued for the main task.
 struct WsMessage {
@@ -58,12 +65,16 @@ public:
     esp_err_t init(int core);
 
     bool ready() const { return server_ != nullptr; }
-    int clientCount() const;   // connected WebSocket clients
+    bool connected() const;    // a website is connected
+    int clientFd() const;      // the website's socket, or -1
 
     // Blocks until a message arrives (or `wait` ticks pass). Returns false on timeout.
     bool receive(WsMessage *out, TickType_t wait = portMAX_DELAY);
 
-    // Sends one binary frame to a client. Blocks until it is all sent.
+    // Sends one binary frame to the client on fd. Blocks until it is all
+    // sent. ESP_ERR_INVALID_STATE if fd is not (or no longer) the client.
+    // Safe to call from several tasks (replies and logs): one frame goes out
+    // at a time, so they never interleave on the socket.
     esp_err_t send(int fd, const uint8_t *data, size_t len);
 
 private:
@@ -76,16 +87,19 @@ private:
     esp_err_t startAccessPoint();
     esp_err_t startServer(int core);
 
-    bool addClient(int fd);
-    bool removeClient(int fd);
-    bool hasClient(int fd) const;
+    bool isClient(int fd) const;
 
     httpd_handle_t server_ = nullptr;
+
+    SemaphoreHandle_t sendLock_ = nullptr;
+    StaticSemaphore_t sendLockBuf_;
 
     QueueHandle_t rxQueue_ = nullptr;
     StaticQueue_t rxQueueBuf_;
     uint8_t *rxQueueStorage_ = nullptr;
 
-    mutable portMUX_TYPE clientsLock_ = portMUX_INITIALIZER_UNLOCKED;
-    int clients_[WS_MAX_CLIENTS] = { -1, -1, -1, -1 };
+    // The one WebSocket client's socket, or -1. Written by the httpd task,
+    // read by the main task in send().
+    mutable portMUX_TYPE clientLock_ = portMUX_INITIALIZER_UNLOCKED;
+    int client_ = -1;
 };

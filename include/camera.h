@@ -32,7 +32,7 @@ class I2CBus;
 #define CAM_PIN_RESET -1
 #define CAM_PIN_PWDN  -1
 
-#define CAM_XCLK_HZ     20000000
+#define CAM_XCLK_HZ     10000000
 #define CAM_PIXFORMAT   PIXFORMAT_RGB565
 #define CAM_FRAMESIZE   FRAMESIZE_QVGA   // 320x240
 #define CAM_FB_COUNT    2
