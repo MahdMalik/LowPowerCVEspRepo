@@ -1,0 +1,114 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "tensorflow/lite/micro/micro_interpreter.h"
+
+class Camera;
+class PowerMonitor;
+
+// --------------------------------------------------
+// Model data (defined in baseline_model_data.cpp)
+// --------------------------------------------------
+
+// The symbol names come from `export_for_tflm.py --name`; the default is g_model.
+// If you embed several models, give each its own name and switch it here.
+extern const unsigned char g_model[];
+extern const unsigned int g_model_len;
+
+// --------------------------------------------------
+// Model settings
+// --------------------------------------------------
+
+#define MODEL_INPUT_W   224
+#define MODEL_INPUT_H   224
+#define MODEL_INPUT_C   3
+
+// 21 hand landmarks x (x, y)
+#define MODEL_OUTPUT_COUNT 42
+
+// Tensor arena in PSRAM. 0 = take the largest free PSRAM block minus 512 KB.
+// After a successful run the log prints how much was actually used; set this
+// to a fixed value (a bit above it) once you know.
+#define TFLM_ARENA_BYTES 0
+
+// Ops registered with the resolver; raise if you add more.
+#define MODEL_MAX_OPS 32
+
+// Result of one runInference() call.
+struct ModelResult {
+    bool ok = false;               // false if capture, preprocess or Invoke failed
+    bool captured = false;         // false if the camera gave no frame
+    float values[MODEL_OUTPUT_COUNT] = {};
+    size_t count = 0;              // valid entries in values[]
+
+    int64_t cam_us = 0;            // frame grab (includes waiting for a frame)
+    int64_t preprocess_us = 0;
+    int64_t invoke_us = 0;
+
+    // Only filled when a running PowerMonitor was passed to the Model.
+    bool energy_valid = false;
+    double invoke_energy_mj = 0;   // energy used during Invoke()
+    float invoke_avg_power_mw = 0;
+
+    uint32_t frame = 0;            // runInference() calls so far
+    uint32_t cam_failures = 0;
+    uint32_t model_failures = 0;
+};
+
+// TFLite Micro hand-landmark model.
+//
+// init() starts a worker task pinned to the inference core; it lives forever
+// and runs nothing but Invoke(). runInference() is a blocking call, roughly
+// `await` in other languages: on the caller's core it grabs a frame and
+// preprocesses it, then wakes the worker (start_), sleeps until the worker
+// signals done_, and returns the result. While it sleeps, the caller's core
+// is free for other tasks (power sampling, LED, camera driver).
+//
+// Call runInference() from one task only; it is not meant for several callers.
+class Model {
+public:
+    // power is optional; when given (and running) each result carries the
+    // energy used during Invoke().
+    explicit Model(Camera &camera, PowerMonitor *power = nullptr);
+
+    // Starts the worker on `core`, which loads the model, allocates the arena
+    // and checks tensor shapes/types. Blocks until that is done. stack_bytes
+    // is the worker's stack (TFLite Micro needs a lot).
+    bool init(int core, int priority, uint32_t stack_bytes);
+    bool ready() const { return interp_ != nullptr; }
+
+    // Capture -> preprocess (caller's core) -> Invoke (inference core).
+    // Blocks until finished.
+    ModelResult runInference();
+
+private:
+    static void workerEntry(void *arg);
+    void workerLoop();
+    bool setupInterpreter();
+    float readOutput(int i) const;
+
+    Camera &camera_;
+    PowerMonitor *power_;
+
+    tflite::MicroInterpreter *interp_ = nullptr;
+    TfLiteTensor *input_ = nullptr;
+    TfLiteTensor *output_ = nullptr;
+    size_t outputCount_ = 0;
+
+    uint32_t frames_ = 0;
+    uint32_t failures_ = 0;
+
+    // Caller -> worker: "input tensor is ready, run it".
+    // Worker -> caller: "done, job_ holds the result" (also used once at init).
+    TaskHandle_t worker_ = nullptr;
+    SemaphoreHandle_t start_ = nullptr;
+    StaticSemaphore_t startBuf_;
+    SemaphoreHandle_t done_ = nullptr;
+    StaticSemaphore_t doneBuf_;
+    ModelResult job_;   // shared with the worker; handed over via the semaphores
+};

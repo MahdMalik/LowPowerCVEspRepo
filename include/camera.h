@@ -1,0 +1,82 @@
+#pragma once
+
+#include <stdint.h>
+
+#include "esp_camera.h"
+#include "esp_err.h"
+
+class I2CBus;
+#include "tensorflow/lite/micro/micro_interpreter.h"   // TfLiteTensor
+
+// --------------------------------------------------
+// OV7670 pin configuration
+// --------------------------------------------------
+
+#define CAM_PIN_VSYNC 16
+#define CAM_PIN_HREF  17
+#define CAM_PIN_PCLK  15
+#define CAM_PIN_XCLK  18
+
+#define CAM_PIN_D0 1
+#define CAM_PIN_D1 2
+#define CAM_PIN_D2 42
+#define CAM_PIN_D3 47
+#define CAM_PIN_D4 21
+#define CAM_PIN_D5 39
+#define CAM_PIN_D6 40
+#define CAM_PIN_D7 41
+
+// SDA/SCL (GPIO8/GPIO9) are on the shared bus, see i2c_bus.h.
+
+// RESET and PWDN are not connected
+#define CAM_PIN_RESET -1
+#define CAM_PIN_PWDN  -1
+
+#define CAM_XCLK_HZ     20000000
+#define CAM_PIXFORMAT   PIXFORMAT_RGB565
+#define CAM_FRAMESIZE   FRAMESIZE_QVGA   // 320x240
+#define CAM_FB_COUNT    2
+
+// Camera byte order for RGB565. The esp32-camera driver normally delivers the
+// high byte first (RRRRRGGG GGGBBBBB). If colors look wrong (red objects look
+// blue, or everything is a green/purple mess), try changing these.
+#define CAM_RGB565_BIG_ENDIAN 1
+#define CAM_SWAP_RED_BLUE     0
+
+// OV7670 camera. Frames are owned by the driver: getFrame() holds one,
+// releaseFrame() hands it back. Only CAM_FB_COUNT frames exist, so release
+// as soon as you are done with it.
+//
+// Not thread-safe: use from one task (the Model does this under its lock).
+class Camera {
+public:
+    Camera();
+
+    // The I2C bus must already be up; the driver attaches to it for SCCB.
+    esp_err_t init(I2CBus &bus);
+    bool ready() const { return initialized_; }
+
+    // Grabs the latest frame and keeps it as frame(). Releases any frame still
+    // held. Returns false (and counts a failure) if the driver gave nothing.
+    bool getFrame();
+    void releaseFrame();
+
+    const camera_fb_t *frame() const { return fb_; }
+    int64_t lastGrabUs() const { return lastGrabUs_; }   // includes waiting for a frame
+    uint32_t failures() const { return failures_; }
+
+    // Center-crops the held frame to the tensor's HxW, converts RGB565 -> RGB
+    // in [0,1] (quantized if the tensor is int8) and writes it HWC into the
+    // tensor. Returns false if there is no frame or it is unusable.
+    bool preprocess(TfLiteTensor *input) const;
+
+private:
+    bool initialized_ = false;
+    camera_fb_t *fb_ = nullptr;
+    int64_t lastGrabUs_ = 0;
+    uint32_t failures_ = 0;
+
+    // 5- and 6-bit channel values expanded to 8 bits and scaled to [0, 1].
+    float lut5_[32];
+    float lut6_[64];
+};

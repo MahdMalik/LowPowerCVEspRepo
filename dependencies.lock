@@ -52,6 +52,6 @@ direct_dependencies:
 - espressif/esp_jpeg
 - espressif/led_strip
 - idf
-manifest_hash: 23a69a9d13c43c3af9f51270a4c974fa505624db4358c12804a085964ac37aef
+manifest_hash: 0419d8e36091901fb38d6ea893c698f0d0dfe6cb45360f5bc75ba8b67202de5a
 target: esp32s3
 version: 3.0.0
