@@ -7,12 +7,16 @@ Objects (all created here, live for the whole program):
 - Camera       OV7670, QVGA RGB565 frames in PSRAM, crop/convert to model input
 - Model        TFLite Micro; capture -> preprocess -> Invoke, keeps last result
 - StatusLed    original Blink Example LED, toggled by its own task
+- WifiConnection SoftAP + WebSocket server (ws://192.168.4.1/ws) for the website
+- MessageHandler answers website requests (camera frame, model inference)
 
 Tasks:
 - inference   (core 1) owned by Model; runs only Invoke(), woken per frame
-- frame_task  (core 0) capture + preprocess, waits on inference, logs each frame
+- frame_task  (core 0) waits for a website request, then capture (+ inference
+                       on core 1), reply, log. Without Wi-Fi: runs in a loop.
 - power_task  (core 0) INA226 sampling
 - blink_task  (core 0) LED heartbeat
+- wifi + httpd (core 0) Wi-Fi driver, lwIP and the WebSocket server
 - main task   (core 0) setup, then logs power once per second
 */
 
@@ -33,6 +37,8 @@ Tasks:
 #include "camera.h"
 #include "model.h"
 #include "status_led.h"
+#include "wifi_connection.h"
+#include "message_handler.h"
 
 static const char *TAG = "app";
 
@@ -41,6 +47,8 @@ static PowerMonitor s_power;
 static Camera s_camera;
 static Model s_model(s_camera, &s_power);
 static StatusLed s_led;
+static WifiConnection s_wifi;
+static MessageHandler s_handler(s_wifi, s_camera, s_model);
 
 // --------------------------------------------------
 // Frame loop (core 0)
@@ -59,72 +67,59 @@ static void log_power_suffix(char *buf, size_t len)
 
 static void frame_task(void *pvParameters)
 {
-    char power_str[96];
-
 #if ENABLE_INFERENCE
-    // Starts the inference worker on core 1 and blocks until the model is loaded.
+    // Starts the inference worker on core 1 and blocks until the model is
+    // loaded. Also prints the peak activation memory report.
     if (!s_model.init(MODEL_TASK_CORE, INFERENCE_TASK_PRIO, INFERENCE_TASK_STACK)) {
         ESP_LOGE(TAG, "Model setup failed. Inference disabled.");
-        vTaskDelete(NULL);
-        return;
-    }
-
-    while (true) {
-        // Blocks this task until core 1 finishes; core 0 keeps running the
-        // other tasks meanwhile.
-        ModelResult r = s_model.runInference();
-
-        // Camera failures are already logged (rate-limited) by the Camera.
-        if (r.captured) {
-            log_power_suffix(power_str, sizeof(power_str));
-
-            if (r.energy_valid) {
-                ESP_LOGI(TAG,
-                         "Frame %" PRIu32 " | Cam: %.1f ms | Pre: %.1f ms | Model: %.1f ms | "
-                         "Inference energy: %.1f mJ (avg %.1f mW) | "
-                         "Cam fails: %" PRIu32 " | Model fails: %" PRIu32 " | Out[0..1]: %.2f %.2f%s",
-                         r.frame, r.cam_us / 1000.0, r.preprocess_us / 1000.0, r.invoke_us / 1000.0,
-                         r.invoke_energy_mj, r.invoke_avg_power_mw,
-                         r.cam_failures, r.model_failures,
-                         r.count > 0 ? r.values[0] : 0.0f, r.count > 1 ? r.values[1] : 0.0f,
-                         power_str);
-            } else {
-                ESP_LOGI(TAG,
-                         "Frame %" PRIu32 " | Cam: %.1f ms | Pre: %.1f ms | Model: %.1f ms | "
-                         "Cam fails: %" PRIu32 " | Model fails: %" PRIu32 " | Out[0..1]: %.2f %.2f%s",
-                         r.frame, r.cam_us / 1000.0, r.preprocess_us / 1000.0, r.invoke_us / 1000.0,
-                         r.cam_failures, r.model_failures,
-                         r.count > 0 ? r.values[0] : 0.0f, r.count > 1 ? r.values[1] : 0.0f,
-                         power_str);
-            }
-        }
-
-        // Let lower-priority tasks run between frames.
-        vTaskDelay(1);
     }
 #else
-    ESP_LOGW(TAG, "ENABLE_INFERENCE is 0: camera-only mode, no model will run");
+    ESP_LOGW(TAG, "ENABLE_INFERENCE is 0: no model will run");
+#endif
+
+    // Normal mode: do nothing until the website asks.
+    if (s_handler.ready()) {
+        ESP_LOGI(TAG, "Waiting for requests from the website");
+        while (true) {
+            s_handler.waitAndHandle();
+        }
+    }
+
+    // No website link (ENABLE_WIFI off or setup failed): run continuously,
+    // as before, so the board can still be benchmarked on its own.
+    ESP_LOGW(TAG, "No website link: running %s continuously",
+             s_model.ready() ? "inference" : "the camera");
+    char power_str[96];
     uint32_t frames = 0;
 
     while (true) {
-        if (!s_camera.getFrame()) {
-            // Never spin here: without a delay a dead camera makes this loop
-            // hog the CPU and can trip the task watchdog.
-            vTaskDelay(pdMS_TO_TICKS(10));
-            continue;
-        }
-        s_camera.releaseFrame();
-        frames++;
+        if (s_model.ready()) {
+            // Blocks this task until core 1 finishes.
+            ModelResult r = s_model.runInference();
+            // Camera failures are already logged (rate-limited) by the Camera.
+            if (r.captured) {
+                s_model.logResult(r);
+            }
+        } else {
+            if (!s_camera.getFrame()) {
+                // Never spin here: without a delay a dead camera makes this loop
+                // hog the CPU and can trip the task watchdog.
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+            s_camera.releaseFrame();
+            frames++;
 
-        if (frames % 30 == 0) {
-            log_power_suffix(power_str, sizeof(power_str));
-            ESP_LOGI(TAG, "Camera-only: %" PRIu32 " frames OK, last grab %.1f ms, "
-                          "grab failures %" PRIu32 "%s",
-                     frames, s_camera.lastGrabUs() / 1000.0, s_camera.failures(), power_str);
+            if (frames % 30 == 0) {
+                log_power_suffix(power_str, sizeof(power_str));
+                ESP_LOGI(TAG, "Camera-only: %" PRIu32 " frames OK, last grab %.1f ms, "
+                              "grab failures %" PRIu32 "%s",
+                         frames, s_camera.lastGrabUs() / 1000.0, s_camera.failures(), power_str);
+            }
         }
+        // Let lower-priority tasks run between frames.
         vTaskDelay(1);
     }
-#endif
 }
 
 // --------------------------------------------------
@@ -145,6 +140,17 @@ extern "C" void app_main(void)
         ESP_LOGE(TAG, "PSRAM unavailable!");
         s_led.startBlinkTask(HOUSEKEEPING_CORE, BLINK_TASK_PRIO, BLINK_TASK_STACK);
         return;
+    }
+
+    // Wi-Fi and the send buffer first: they need their memory before the
+    // tensor arena claims most of the PSRAM. A failure here does not stop
+    // the rest; the frame task then runs continuously instead.
+    if (ENABLE_WIFI) {
+        if (s_wifi.init(HOUSEKEEPING_CORE) != ESP_OK) {
+            ESP_LOGE(TAG, "Wi-Fi setup failed. Continuing without the website link.");
+        } else if (s_handler.init() != ESP_OK) {
+            ESP_LOGE(TAG, "Message handler setup failed. Continuing without the website link.");
+        }
     }
 
     // Create the shared I2C bus first; both the INA226 and the camera use it

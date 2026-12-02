@@ -39,6 +39,11 @@ extern const unsigned int g_model_len;
 // Ops registered with the resolver; raise if you add more.
 #define MODEL_MAX_OPS 32
 
+// At startup the Model prints its peak activation memory and every tensor
+// alive at the peak op. 1 = also print live activation bytes after every op
+// (one line per op, so long for big models).
+#define MODEL_PRINT_MEMORY_TIMELINE 0
+
 // Result of one runInference() call.
 struct ModelResult {
     bool ok = false;               // false if capture, preprocess or Invoke failed
@@ -86,10 +91,25 @@ public:
     // Blocks until finished.
     ModelResult runInference();
 
+    // Same, but uses the frame the Camera already holds (camera.getFrame()
+    // was called by the caller). Releases that frame. Lets the caller also
+    // copy the image before the model runs.
+    ModelResult runOnHeldFrame();
+
+    // One log line: timings, energy, failures, first outputs, current power.
+    void logResult(const ModelResult &r) const;
+
+    // From the arena after AllocateTensors(). Activation = the planned
+    // non-persistent region (intermediate tensors at their peak overlap,
+    // plus scratch buffers). Persistent = tensor structs, op data, etc.
+    size_t activationBytes() const { return activationBytes_; }
+    size_t persistentBytes() const { return persistentBytes_; }
+
 private:
     static void workerEntry(void *arg);
     void workerLoop();
     bool setupInterpreter();
+    void printPeakMemory(const tflite::Model *model) const;
     float readOutput(int i) const;
 
     Camera &camera_;
@@ -99,6 +119,8 @@ private:
     TfLiteTensor *input_ = nullptr;
     TfLiteTensor *output_ = nullptr;
     size_t outputCount_ = 0;
+    size_t activationBytes_ = 0;
+    size_t persistentBytes_ = 0;
 
     uint32_t frames_ = 0;
     uint32_t failures_ = 0;

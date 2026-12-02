@@ -123,9 +123,25 @@ static inline void store_input(TfLiteTensor *t, size_t idx, float v)
 // center HxW pixels, convert RGB565 -> RGB in [0,1], and write it in HWC order
 // into the model input. No resizing: the hand needs to fill the middle of the
 // camera view.
+bool Camera::frameUsable(size_t out_w, size_t out_h) const
+{
+    if (fb_ == nullptr || fb_->buf == nullptr) {
+        return false;
+    }
+    if (fb_->format != PIXFORMAT_RGB565 ||
+        fb_->width < out_w || fb_->height < out_h ||
+        fb_->len < (size_t)fb_->width * fb_->height * 2) {
+        ESP_LOGE(TAG, "Unexpected frame: format=%d %ux%u len=%u",
+                 (int)fb_->format, (unsigned)fb_->width, (unsigned)fb_->height,
+                 (unsigned)fb_->len);
+        return false;
+    }
+    return true;
+}
+
 bool Camera::preprocess(TfLiteTensor *input) const
 {
-    if (fb_ == nullptr || fb_->buf == nullptr || input == nullptr) {
+    if (input == nullptr) {
         return false;
     }
 
@@ -133,12 +149,7 @@ bool Camera::preprocess(TfLiteTensor *input) const
     const size_t out_h = (size_t)input->dims->data[1];
     const size_t out_w = (size_t)input->dims->data[2];
 
-    if (fb_->format != PIXFORMAT_RGB565 ||
-        fb_->width < out_w || fb_->height < out_h ||
-        fb_->len < (size_t)fb_->width * fb_->height * 2) {
-        ESP_LOGE(TAG, "Unexpected frame: format=%d %ux%u len=%u",
-                 (int)fb_->format, (unsigned)fb_->width, (unsigned)fb_->height,
-                 (unsigned)fb_->len);
+    if (!frameUsable(out_w, out_h)) {
         return false;
     }
 
@@ -174,5 +185,40 @@ bool Camera::preprocess(TfLiteTensor *input) const
         }
     }
 
+    return true;
+}
+
+bool Camera::copyCropRgb888(uint8_t *dst, size_t out_w, size_t out_h) const
+{
+    if (dst == nullptr || !frameUsable(out_w, out_h)) {
+        return false;
+    }
+
+    const size_t x0 = (fb_->width  - out_w) / 2;
+    const size_t y0 = (fb_->height - out_h) / 2;
+
+    for (size_t y = 0; y < out_h; y++) {
+        const uint8_t *row = fb_->buf + ((y0 + y) * fb_->width + x0) * 2;
+
+        for (size_t x = 0; x < out_w; x++) {
+#if CAM_RGB565_BIG_ENDIAN
+            const uint16_t p = ((uint16_t)row[2 * x] << 8) | row[2 * x + 1];
+#else
+            const uint16_t p = ((uint16_t)row[2 * x + 1] << 8) | row[2 * x];
+#endif
+            // Expand 5/6-bit channels to 8 bits by bit replication, same as
+            // the model input (so 31 -> 255, not 248).
+            const uint8_t r5 = (p >> 11) & 0x1F, g6 = (p >> 5) & 0x3F, b5 = p & 0x1F;
+            uint8_t r = (r5 << 3) | (r5 >> 2);
+            const uint8_t g = (g6 << 2) | (g6 >> 4);
+            uint8_t b = (b5 << 3) | (b5 >> 2);
+#if CAM_SWAP_RED_BLUE
+            const uint8_t tmp = r; r = b; b = tmp;
+#endif
+            *dst++ = r;
+            *dst++ = g;
+            *dst++ = b;
+        }
+    }
     return true;
 }

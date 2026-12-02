@@ -1,2 +1,10 @@
 CONFIG_BLINK_LED_GPIO=y
 CONFIG_BLINK_GPIO=8
+
+# WebSocket server for the website (esp_http_server)
+CONFIG_HTTPD_WS_SUPPORT=y
+# Needed in IDF v6+: the handshake no longer reaches the URI handler
+CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT=y
+# Keep Wi-Fi and the network stack on core 0; core 1 is for inference only
+CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_0=y
+CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y

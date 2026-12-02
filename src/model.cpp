@@ -1,6 +1,9 @@
 #include "model.h"
 
 #include <inttypes.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <new>
 
 #include "freertos/task.h"
@@ -8,7 +11,9 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 
+#include "tensorflow/lite/micro/flatbuffer_utils.h"
 #include "tensorflow/lite/micro/micro_mutable_op_resolver.h"
+#include "tensorflow/lite/micro/recording_micro_interpreter.h"
 // The schema header has moved between TFLite Micro releases, so use whichever
 // one exists. micro_interpreter.h includes it too, so tflite::GetModel is
 // available either way.
@@ -140,7 +145,9 @@ bool Model::setupInterpreter()
     resolver->AddSlice();
     resolver->AddStridedSlice();
 
-    auto *interp = new (std::nothrow) tflite::MicroInterpreter(model, *resolver, arena, arena_size);
+    // The recording interpreter behaves the same but keeps track of how the
+    // arena is split, so we can report activation vs. persistent memory.
+    auto *interp = new (std::nothrow) tflite::RecordingMicroInterpreter(model, *resolver, arena, arena_size);
     if (interp == nullptr) {
         ESP_LOGE(TAG, "Could not allocate interpreter");
         return false;
@@ -154,6 +161,14 @@ bool Model::setupInterpreter()
 
     ESP_LOGI(TAG, "Tensor arena: %u bytes used of %u",
              (unsigned)interp->arena_used_bytes(), (unsigned)arena_size);
+
+    const auto *arena_alloc = interp->GetMicroAllocator().GetSimpleMemoryAllocator();
+    activationBytes_ = arena_alloc->GetNonPersistentUsedBytes();
+    persistentBytes_ = arena_alloc->GetPersistentUsedBytes();
+    ESP_LOGI(TAG, "Peak activation memory: %u bytes (%.1f KB) | persistent: %u bytes (%.1f KB)",
+             (unsigned)activationBytes_, activationBytes_ / 1024.0,
+             (unsigned)persistentBytes_, persistentBytes_ / 1024.0);
+    printPeakMemory(model);
 
     TfLiteTensor *input = interp->input(0);
     TfLiteTensor *output = interp->output(0);
@@ -257,15 +272,15 @@ void Model::workerLoop()
 
 ModelResult Model::runInference()
 {
-    ModelResult r;
     if (interp_ == nullptr) {
-        return r;
+        return ModelResult();
     }
-    r.frame = ++frames_;
 
-    // Capture and preprocess here, on the caller's core, so the inference
-    // core only ever runs Invoke().
+    // Capture here, on the caller's core, so the inference core only ever
+    // runs Invoke().
     if (!camera_.getFrame()) {
+        ModelResult r;
+        r.frame = ++frames_;
         r.cam_us = camera_.lastGrabUs();
         r.cam_failures = camera_.failures();
         r.model_failures = failures_;
@@ -273,6 +288,17 @@ ModelResult Model::runInference()
         vTaskDelay(pdMS_TO_TICKS(10));
         return r;
     }
+    return runOnHeldFrame();
+}
+
+ModelResult Model::runOnHeldFrame()
+{
+    ModelResult r;
+    if (interp_ == nullptr || camera_.frame() == nullptr) {
+        camera_.releaseFrame();
+        return r;
+    }
+    r.frame = ++frames_;
     r.cam_us = camera_.lastGrabUs();
     r.captured = true;
 
@@ -300,4 +326,219 @@ ModelResult Model::runInference()
     r.cam_failures = camera_.failures();
     r.model_failures = failures_;
     return r;
+}
+
+void Model::logResult(const ModelResult &r) const
+{
+    char power_str[96] = "";
+    if (power_ != nullptr && power_->running()) {
+        const PowerSample p = power_->getData();
+        snprintf(power_str, sizeof(power_str), " | Now: %.1f mW %.2f mA | Total: %.1f mJ",
+                 p.power_mw, p.current_ma, p.energy_mj);
+    }
+
+    char energy_str[64] = "";
+    if (r.energy_valid) {
+        snprintf(energy_str, sizeof(energy_str), " | Inference energy: %.1f mJ (avg %.1f mW)",
+                 r.invoke_energy_mj, r.invoke_avg_power_mw);
+    }
+
+    ESP_LOGI(TAG,
+             "Frame %" PRIu32 " | Cam: %.1f ms | Pre: %.1f ms | Model: %.1f ms%s | "
+             "Act mem: %.1f KB | Cam fails: %" PRIu32 " | Model fails: %" PRIu32
+             " | Out[0..1]: %.2f %.2f%s",
+             r.frame, r.cam_us / 1000.0, r.preprocess_us / 1000.0, r.invoke_us / 1000.0,
+             energy_str, activationBytes_ / 1024.0, r.cam_failures, r.model_failures,
+             r.count > 0 ? r.values[0] : 0.0f, r.count > 1 ? r.values[1] : 0.0f,
+             power_str);
+}
+
+// --------------------------------------------------
+// Peak memory report
+// --------------------------------------------------
+
+static size_t tensor_type_bytes(tflite::TensorType t)
+{
+    switch (t) {
+    case tflite::TensorType_BOOL:
+    case tflite::TensorType_INT8:
+    case tflite::TensorType_UINT8:
+        return 1;
+    case tflite::TensorType_INT16:
+    case tflite::TensorType_UINT16:
+    case tflite::TensorType_FLOAT16:
+    case tflite::TensorType_BFLOAT16:
+        return 2;
+    case tflite::TensorType_INT32:
+    case tflite::TensorType_UINT32:
+    case tflite::TensorType_FLOAT32:
+        return 4;
+    case tflite::TensorType_INT64:
+    case tflite::TensorType_UINT64:
+    case tflite::TensorType_FLOAT64:
+    case tflite::TensorType_COMPLEX64:
+        return 8;
+    case tflite::TensorType_COMPLEX128:
+        return 16;
+    default:
+        return 1;   // sub-byte and exotic types: rough
+    }
+}
+
+static const char *op_name(const tflite::Model *model, const tflite::Operator *op)
+{
+    const auto *codes = model->operator_codes();
+    if (codes == nullptr || op->opcode_index() >= codes->size()) {
+        return "?";
+    }
+    return tflite::EnumNameBuiltinOperator(
+        tflite::micro::GetBuiltinCode(codes->Get(op->opcode_index())));
+}
+
+// Works out from the model graph which intermediate tensors are alive at each
+// op (from the op that writes them to the last op that reads them), finds the
+// op where their total size peaks, and lists those tensors, biggest first.
+//
+// This is the tensor-level view. The activation number printed before it
+// comes from the memory planner and can be somewhat larger: it also holds
+// scratch buffers and any gaps from how the planner packs tensors.
+void Model::printPeakMemory(const tflite::Model *model) const
+{
+    if (model->subgraphs() == nullptr || model->subgraphs()->size() == 0) {
+        return;
+    }
+    const tflite::SubGraph *sg = model->subgraphs()->Get(0);
+    const auto *tensors = sg->tensors();
+    const auto *ops = sg->operators();
+    const auto *buffers = model->buffers();
+    if (tensors == nullptr || ops == nullptr || ops->size() == 0) {
+        return;
+    }
+
+    const int n = (int)tensors->size();
+    const int nops = (int)ops->size();
+
+    int *first = (int *)malloc(n * sizeof(int));
+    int *last = (int *)malloc(n * sizeof(int));
+    size_t *bytes = (size_t *)malloc(n * sizeof(size_t));
+    int *live = (int *)malloc(n * sizeof(int));
+    if (!first || !last || !bytes || !live) {
+        ESP_LOGW(TAG, "Not enough memory for the peak memory report");
+        free(first); free(last); free(bytes); free(live);
+        return;
+    }
+
+    // Size of every tensor that lives in the arena. Constants (weights, kept
+    // in flash) and variable tensors (persistent) count as 0.
+    for (int i = 0; i < n; i++) {
+        const tflite::Tensor *t = tensors->Get(i);
+        first[i] = INT_MAX;
+        last[i] = -1;
+        bytes[i] = 0;
+
+        bool is_const = false;
+        if (buffers != nullptr && t->buffer() < buffers->size()) {
+            const tflite::Buffer *b = buffers->Get(t->buffer());
+            is_const = b != nullptr &&
+                       ((b->data() != nullptr && b->data()->size() > 0) || b->offset() > 1);
+        }
+        if (is_const || t->is_variable()) {
+            continue;
+        }
+
+        size_t elems = 1;
+        if (t->shape() != nullptr) {
+            for (uint32_t d = 0; d < t->shape()->size(); d++) {
+                const int32_t dim = t->shape()->Get(d);
+                elems *= (dim > 0 ? (size_t)dim : 1);
+            }
+        }
+        bytes[i] = elems * tensor_type_bytes(t->type());
+    }
+
+    // Lifetimes: graph inputs exist from the start, graph outputs to the end,
+    // everything else from the op that writes it to the last op that reads it.
+    if (sg->inputs() != nullptr) {
+        for (uint32_t k = 0; k < sg->inputs()->size(); k++) {
+            const int idx = sg->inputs()->Get(k);
+            if (idx >= 0 && idx < n) first[idx] = 0;
+        }
+    }
+    if (sg->outputs() != nullptr) {
+        for (uint32_t k = 0; k < sg->outputs()->size(); k++) {
+            const int idx = sg->outputs()->Get(k);
+            if (idx >= 0 && idx < n) last[idx] = nops - 1;
+        }
+    }
+    for (int i = 0; i < nops; i++) {
+        const tflite::Operator *op = ops->Get(i);
+        const ::flatbuffers::Vector<int32_t> *lists[2] = { op->inputs(), op->outputs() };
+        for (const auto *list : lists) {
+            if (list == nullptr) continue;
+            for (uint32_t k = 0; k < list->size(); k++) {
+                const int idx = list->Get(k);
+                if (idx < 0 || idx >= n) continue;
+                if (i < first[idx]) first[idx] = i;
+                if (i > last[idx]) last[idx] = i;
+            }
+        }
+    }
+
+    // Live bytes at each op; remember the peak.
+    int peak_op = 0;
+    size_t peak_bytes = 0;
+    for (int i = 0; i < nops; i++) {
+        size_t sum = 0;
+        for (int t = 0; t < n; t++) {
+            if (bytes[t] && first[t] <= i && i <= last[t]) sum += bytes[t];
+        }
+#if MODEL_PRINT_MEMORY_TIMELINE
+        ESP_LOGI(TAG, "  op %3d %-22s live %8u B", i, op_name(model, ops->Get(i)), (unsigned)sum);
+#endif
+        if (sum > peak_bytes) {
+            peak_bytes = sum;
+            peak_op = i;
+        }
+    }
+
+    // Tensors alive at the peak, biggest first.
+    int nlive = 0;
+    for (int t = 0; t < n; t++) {
+        if (bytes[t] && first[t] <= peak_op && peak_op <= last[t]) live[nlive++] = t;
+    }
+    for (int a = 1; a < nlive; a++) {   // insertion sort; only a handful of tensors
+        const int v = live[a];
+        int b = a - 1;
+        while (b >= 0 && bytes[live[b]] < bytes[v]) {
+            live[b + 1] = live[b];
+            b--;
+        }
+        live[b + 1] = v;
+    }
+
+    ESP_LOGI(TAG, "Peak tensor memory: %u bytes (%.1f KB) at op %d of %d (%s), %d tensors alive:",
+             (unsigned)peak_bytes, peak_bytes / 1024.0, peak_op, nops,
+             op_name(model, ops->Get(peak_op)), nlive);
+
+    for (int k = 0; k < nlive; k++) {
+        const int idx = live[k];
+        const tflite::Tensor *t = tensors->Get(idx);
+
+        char shape[48] = "[";
+        size_t pos = 1;
+        if (t->shape() != nullptr) {
+            for (uint32_t d = 0; d < t->shape()->size() && pos < sizeof(shape) - 12; d++) {
+                pos += snprintf(shape + pos, sizeof(shape) - pos, d ? ",%d" : "%d",
+                                (int)t->shape()->Get(d));
+            }
+        }
+        snprintf(shape + pos, sizeof(shape) - pos, "]");
+
+        ESP_LOGI(TAG, "  %9u B %5.1f%%  %-20s %-8s ops %d-%d  #%d %s",
+                 (unsigned)bytes[idx], peak_bytes ? 100.0 * bytes[idx] / peak_bytes : 0.0,
+                 shape, tflite::EnumNameTensorType(t->type()), first[idx], last[idx], idx,
+                 t->name() ? t->name()->c_str() : "");
+    }
+
+    free(first); free(last); free(bytes); free(live);
 }

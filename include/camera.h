@@ -70,7 +70,13 @@ public:
     // tensor. Returns false if there is no frame or it is unusable.
     bool preprocess(TfLiteTensor *input) const;
 
+    // Same center crop, as 8-bit RGB (3 bytes per pixel, row by row) into
+    // dst, which must hold out_w * out_h * 3 bytes. For sending to the website.
+    bool copyCropRgb888(uint8_t *dst, size_t out_w, size_t out_h) const;
+
 private:
+    bool frameUsable(size_t out_w, size_t out_h) const;
+
     bool initialized_ = false;
     camera_fb_t *fb_ = nullptr;
     int64_t lastGrabUs_ = 0;

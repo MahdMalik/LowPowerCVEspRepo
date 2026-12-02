@@ -6,6 +6,9 @@
 // the camera errors ("FB-SIZE: incomplete frame") go away.
 #define ENABLE_POWER_MONITOR 1   // INA226 init + background sampling
 #define ENABLE_INFERENCE     1   // 0 = camera-only: grab frames, no model
+// Wi-Fi SoftAP + WebSocket server for the website. The radio adds a lot of
+// current draw, so turn this off for clean power measurements.
+#define ENABLE_WIFI          1
 
 // Core assignment (ESP32-S3 has two). Core 1 runs only the Model's inference
 // worker (Invoke()). Everything else stays on core 0: the frame loop
@@ -20,8 +23,9 @@
 // Inference worker (core 1): TFLite Micro needs far more stack than 4 KB.
 #define INFERENCE_TASK_STACK 16384
 #define INFERENCE_TASK_PRIO  5
-// Frame loop (core 0): grabs frames, calls model.runInference(), logs.
-#define FRAME_TASK_STACK    6144
+// Frame task (core 0): waits for website requests and answers them (camera,
+// model, send). Without Wi-Fi it runs camera/model in a loop instead.
+#define FRAME_TASK_STACK    8192
 #define FRAME_TASK_PRIO     5
 #define POWER_TASK_STACK    4096
 #define POWER_TASK_PRIO     6     // above inference so 10 ms samples stay on time

@@ -6,6 +6,9 @@ idf_component_register(
         "camera.cpp"
         "model.cpp"
         "status_led.cpp"
+        "wifi_connection.cpp"
+        "msgpack_lite.cpp"
+        "message_handler.cpp"
         "baseline_model_data.cpp"
     INCLUDE_DIRS "../include"
     REQUIRES
@@ -15,4 +18,9 @@ idf_component_register(
         led_strip
         esp_timer
         esp-tflite-micro
+        esp_wifi
+        esp_netif
+        esp_event
+        esp_http_server
+        nvs_flash
 )
