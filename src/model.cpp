@@ -61,6 +61,7 @@ bool Model::init(int core, int priority, uint32_t stack_bytes)
     }
 
     start_ = xSemaphoreCreateBinaryStatic(&startBuf_);
+    calEvents_ = xEventGroupCreateStatic(&calEventsBuf_);
     done_ = xSemaphoreCreateBinaryStatic(&doneBuf_);
 
     BaseType_t ok = xTaskCreatePinnedToCore(workerEntry, "inference", stack_bytes,
@@ -248,6 +249,8 @@ void Model::sleepUs(int64_t us) const
 void Model::calibrateLatency()
 {
     const size_t n = input_->bytes / (input_->type == kTfLiteFloat32 ? sizeof(float) : 1);
+    LOGI(LOG_NORMAL, "Latency calibration: %d inferences on random input (model requests wait until done)",
+         MODEL_LATENCY_CALIBRATION_RUNS);
     int64_t total = 0;
     int runs = 0;
 
@@ -269,8 +272,8 @@ void Model::calibrateLatency()
     }
 
     simInvokeUs_ = runs > 0 ? total / runs : 0;
-    LOGI(LOG_NORMAL, "Latency calibration: %d runs on random input, mean %.1f ms "
-                     "(used as the simulated inference time)",
+    LOGI(LOG_NORMAL, "Latency calibration done: %d runs on random input, mean %.1f ms "
+                     "(used as the simulated inference time). Model requests are served now.",
          runs, simInvokeUs_ / 1000.0);
 }
 
@@ -291,6 +294,7 @@ void Model::workerLoop()
     // that arrives now simply waits until it is done (this task takes jobs in
     // order), and a simulated one therefore always sees the measured time.
     calibrateLatency();
+    xEventGroupSetBits(calEvents_, 1);
 
     while (true) {
         xSemaphoreTake(start_, portMAX_DELAY);
@@ -343,11 +347,26 @@ void Model::execute(ModelResult &r, bool simulate)
     r = job_;
 }
 
+bool Model::calibrated() const
+{
+    return calEvents_ != nullptr && (xEventGroupGetBits(calEvents_) & 1);
+}
+
+void Model::waitCalibrated() const
+{
+    if (interp_ == nullptr || calibrated()) {
+        return;
+    }
+    LOGI(LOG_NORMAL, "Waiting for the latency calibration to finish...");
+    xEventGroupWaitBits(calEvents_, 1, pdFALSE, pdTRUE, portMAX_DELAY);
+}
+
 ModelResult Model::runInference()
 {
     if (interp_ == nullptr) {
         return ModelResult();
     }
+    waitCalibrated();
 
     // Capture here, on the caller's core, so the inference core only ever
     // runs Invoke().
@@ -371,6 +390,7 @@ ModelResult Model::runOnHeldFrame(bool simulate)
         camera_.releaseFrame();
         return r;
     }
+    waitCalibrated();
     r.frame = ++frames_;
     r.cam_us = camera_.lastGrabUs();
     r.captured = true;
@@ -395,29 +415,68 @@ ModelResult Model::runOnHeldFrame(bool simulate)
     return r;
 }
 
+// Writes one normalized (0..1) value into element idx of the input tensor.
+static inline void put_input(TfLiteTensor *t, size_t idx, float v)
+{
+    if (t->type == kTfLiteFloat32) {
+        t->data.f[idx] = v;
+    } else {
+        int q = (int)lrintf(v / t->params.scale) + t->params.zero_point;
+        if (q < -128) q = -128;
+        if (q > 127)  q = 127;
+        t->data.int8[idx] = (int8_t)q;
+    }
+}
+
 ModelResult Model::runOnRgb888(const uint8_t *rgb, size_t w, size_t h)
 {
     ModelResult r;
-    if (interp_ == nullptr || rgb == nullptr ||
-        w != (size_t)input_->dims->data[2] || h != (size_t)input_->dims->data[1]) {
+    if (interp_ == nullptr || rgb == nullptr || w == 0 || h == 0) {
         return r;
     }
+    waitCalibrated();
     r.frame = ++frames_;
 
-    // Same normalization as the camera path: each channel to [0, 1].
+    const size_t out_h = (size_t)input_->dims->data[1];
+    const size_t out_w = (size_t)input_->dims->data[2];
+    const float k = 1.0f / 255.0f;   // same [0, 1] range as the camera path
+
     const int64_t t0 = esp_timer_get_time();
-    const size_t n = w * h * 3;
-    if (input_->type == kTfLiteFloat32) {
+    if (w == out_w && h == out_h) {
+        const size_t n = w * h * 3;
         for (size_t i = 0; i < n; i++) {
-            input_->data.f[i] = rgb[i] * (1.0f / 255.0f);
+            put_input(input_, i, rgb[i] * k);
         }
     } else {
-        const float inv_scale = 1.0f / input_->params.scale;
-        for (size_t i = 0; i < n; i++) {
-            int q = (int)lrintf(rgb[i] * (1.0f / 255.0f) * inv_scale) + input_->params.zero_point;
-            if (q < -128) q = -128;
-            if (q > 127)  q = 127;
-            input_->data.int8[i] = (int8_t)q;
+        // Bilinear resize with half-pixel centers (what tf.image.resize and
+        // OpenCV's INTER_LINEAR do), straight into the input tensor.
+        const float sx = (float)w / out_w;
+        const float sy = (float)h / out_h;
+        size_t idx = 0;
+        for (size_t oy = 0; oy < out_h; oy++) {
+            float fy = (oy + 0.5f) * sy - 0.5f;
+            if (fy < 0) fy = 0;
+            size_t y0 = (size_t)fy;
+            if (y0 > h - 1) y0 = h - 1;
+            const size_t y1 = y0 + 1 < h ? y0 + 1 : h - 1;
+            const float wy = fy - y0 > 1 ? 1 : fy - y0;
+            const uint8_t *row0 = rgb + y0 * w * 3;
+            const uint8_t *row1 = rgb + y1 * w * 3;
+
+            for (size_t ox = 0; ox < out_w; ox++) {
+                float fx = (ox + 0.5f) * sx - 0.5f;
+                if (fx < 0) fx = 0;
+                size_t x0 = (size_t)fx;
+                if (x0 > w - 1) x0 = w - 1;
+                const size_t x1 = x0 + 1 < w ? x0 + 1 : w - 1;
+                const float wx = fx - x0 > 1 ? 1 : fx - x0;
+
+                for (int c = 0; c < 3; c++) {
+                    const float top = row0[x0 * 3 + c] + (row0[x1 * 3 + c] - row0[x0 * 3 + c]) * wx;
+                    const float bot = row1[x0 * 3 + c] + (row1[x1 * 3 + c] - row1[x0 * 3 + c]) * wx;
+                    put_input(input_, idx++, (top + (bot - top) * wy) * k);
+                }
+            }
         }
     }
     r.preprocess_us = esp_timer_get_time() - t0;

@@ -27,9 +27,11 @@
 
 // Incoming frames up to this size are copied into the queue entry.
 #define WS_MAX_RX_BYTES     256
-// Bigger frames (INFERENCE_IMAGE: a 224x224 RGB888 image, ~150 KB) go into one
-// PSRAM buffer, so only one big message can be waiting at a time. Frames
-// larger than this close the socket.
+// Bigger messages (INFERENCE_IMAGE: up to a 224x224 RGB888 image, 150,560
+// bytes with its msgpack wrapper) are read whole into a PSRAM buffer: a
+// preallocated one, or a fresh heap_caps_malloc if that one is still in use.
+// A message is never read in part. Messages larger than this close the
+// socket (the website never sends one).
 #define WS_BIG_RX_BYTES     (224 * 224 * 3 + 1024)
 // Incoming messages waiting for the main task. Requests that arrive while it
 // is busy (an inference takes seconds) wait here; beyond this they are dropped.
@@ -49,7 +51,8 @@
 struct WsMessage {
     int fd;                          // socket it came from; reply to this
     uint32_t len;
-    uint8_t *big;                    // the big-frame buffer, or nullptr
+    uint8_t *big;                    // PSRAM buffer holding the message, or nullptr
+    bool owned;                      // big was malloc'd for this message (release() frees it)
     uint8_t data[WS_MAX_RX_BYTES];   // small frames live here
 
     const uint8_t *payload() const { return big != nullptr ? big : data; }
@@ -103,6 +106,24 @@ private:
 
     uint8_t *bigBuf_ = nullptr;      // WS_BIG_RX_BYTES in PSRAM
     bool bigBusy_ = false;           // guarded by clientLock_
+
+    // A PSRAM buffer of WS_BIG_RX_BYTES: the preallocated one if free, else
+    // a new allocation (*owned = true). nullptr if neither is possible.
+    uint8_t *claimBig(bool *owned);
+    void releaseBig(uint8_t *buf, bool owned);
+
+    // A message split over several frames (first frame final = false, then
+    // CONTINUE frames). Only touched by the httpd task.
+    struct Assembly {
+        bool active = false;
+        bool binary = false;
+        int fd = -1;
+        uint8_t *buf = nullptr;
+        bool owned = false;
+        size_t len = 0;
+    } asm_;
+    void dropAssembly();
+    void queueMessage(WsMessage &msg);
 
     SemaphoreHandle_t sendLock_ = nullptr;
     StaticSemaphore_t sendLockBuf_;

@@ -6,6 +6,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "freertos/event_groups.h"
 #include "tensorflow/lite/micro/micro_interpreter.h"
 
 class Camera;
@@ -30,6 +31,13 @@ extern const unsigned int g_model_len;
 
 // 21 hand landmarks x (x, y)
 #define MODEL_OUTPUT_COUNT 42
+
+// Units of the model's (x, y) outputs. The MediaPipe hand-landmark model
+// (pruned to its X/Y rows in LowPowerCvML) outputs pixel coordinates of its
+// own input image: 0..MODEL_INPUT_W. Set to 1 for a model that outputs 0..1.
+// Keypoints sent to the website are always converted to pixels of the image
+// the website sees (0..dim).
+#define MODEL_OUTPUT_NORMALIZED 0
 
 // Tensor arena in PSRAM. 0 = take the largest free PSRAM block minus 512 KB.
 // After a successful run the log prints how much was actually used; set this
@@ -108,11 +116,27 @@ public:
     ModelResult runOnHeldFrame(bool simulate = false);
 
     // Runs the model on an RGB888 image (w x h, row-major, R,G,B per pixel)
-    // instead of a camera frame. w x h must match the model input.
+    // instead of a camera frame. Any size: if it is not the model input
+    // size it is resized (bilinear) on the way into the input tensor.
     ModelResult runOnRgb888(const uint8_t *rgb, size_t w, size_t h);
+
+    // Multiply a model output coordinate by this to get pixels of a dim x dim
+    // image showing the same view as the model input.
+    float keypointScale(size_t dim) const
+    {
+        return MODEL_OUTPUT_NORMALIZED ? (float)dim : (float)dim / MODEL_INPUT_W;
+    }
 
     // Mean Invoke() time measured at startup on random input.
     int64_t simulatedInvokeUs() const { return simInvokeUs_; }
+
+    // The latency calibration runs on the inference core after init() returns.
+    // Everything that uses the model waits for it first (the run* methods do
+    // this themselves): calibration writes random data into the same input
+    // tensor, so preprocessing a real image meanwhile would be overwritten.
+    // Call it before grabbing a camera frame so the frame is fresh.
+    bool calibrated() const;
+    void waitCalibrated() const;
 
     // One log line: timings, energy, failures, first outputs, current power.
     void logResult(const ModelResult &r) const;
@@ -153,6 +177,8 @@ private:
     StaticSemaphore_t startBuf_;
     SemaphoreHandle_t done_ = nullptr;
     StaticSemaphore_t doneBuf_;
+    EventGroupHandle_t calEvents_ = nullptr;   // bit 0 = calibration done
+    StaticEventGroup_t calEventsBuf_;
     ModelResult job_;   // shared with the worker; handed over via the semaphores
     bool simulate_ = false;   // with job_: sleep instead of Invoke()
     int64_t simInvokeUs_ = 0;

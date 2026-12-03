@@ -128,6 +128,7 @@ void MessageHandler::handleGetModelInference(int fd)
         LOGW(LOG_NORMAL, "Model is not loaded (ENABLE_INFERENCE off or setup failed); no reply");
         return;
     }
+    model_.waitCalibrated();
     if (!camera_.getFrame()) {
         LOGW(LOG_NORMAL, "Camera gave no frame; no reply");
         return;
@@ -159,10 +160,11 @@ void MessageHandler::handleGetModelInference(int fd)
 
     w.str("res");
     w.array(r.count / 2);
+    const float scale = model_.keypointScale(MSG_IMAGE_DIM);
     for (size_t i = 0; i + 1 < r.count; i += 2) {
         w.array(2);
-        w.f32(r.values[i]);
-        w.f32(r.values[i + 1]);
+        w.f32(r.values[i] * scale);
+        w.f32(r.values[i + 1] * scale);
     }
 
     if (!w.ok()) {
@@ -208,6 +210,7 @@ void MessageHandler::handleBeginExperiment(int fd, const WsMessage &msg)
         LOGI(LOG_NORMAL, "Accuracy experiment started (images come from the website)");
         return;
     }
+    model_.waitCalibrated();
     LOGI(LOG_NORMAL, "Latency/energy experiment started; starting idle baseline "
                      "(simulated inference: %.1f ms)", model_.simulatedInvokeUs() / 1000.0);
     runIdleBaseline(fd, MSG_START_IDLE_END, "Starting");
@@ -241,10 +244,10 @@ void MessageHandler::handleInferenceImage(int fd, const WsMessage &msg)
     if (!msgpack_map_get_uint(msg.payload(), msg.len, "dim", &dim) ||
         !msgpack_map_get_bin(msg.payload(), msg.len, "img", &img, &img_len)) {
         LOGE(LOG_HIGH, "INFERENCE_IMAGE without dim/img");
-    } else if (dim != MODEL_INPUT_W || dim != MODEL_INPUT_H || img_len != dim * dim * 3) {
-        LOGE(LOG_HIGH, "INFERENCE_IMAGE is %" PRIu32 "x%" PRIu32 " with %" PRIu32
-                       " bytes; the model needs %dx%d RGB888 (%d bytes)",
-             dim, dim, img_len, MODEL_INPUT_W, MODEL_INPUT_H, MODEL_INPUT_W * MODEL_INPUT_H * 3);
+    } else if (dim == 0 || dim > 1024 || img_len != dim * dim * 3) {
+        LOGE(LOG_HIGH, "INFERENCE_IMAGE has dim %" PRIu32 " but %" PRIu32
+                       " bytes of image; expected dim*dim*3 = %" PRIu32 " (RGB888)",
+             dim, img_len, dim * dim * 3);
     } else if (!model_.ready()) {
         LOGE(LOG_HIGH, "INFERENCE_IMAGE but the model is not loaded");
     } else {
@@ -252,9 +255,12 @@ void MessageHandler::handleInferenceImage(int fd, const WsMessage &msg)
         if (!r.ok) {
             LOGE(LOG_HIGH, "Inference on the website image failed");
         } else {
-            LOGI(LOG_NORMAL, "Accuracy image | Convert: %.1f ms | Model: %.1f ms | Out[0..1]: %.2f %.2f",
+            LOGI(LOG_NORMAL, "Accuracy image %" PRIu32 "x%" PRIu32 "%s | Convert: %.1f ms | "
+                             "Model: %.1f ms | Keypoint 0: %.1f %.1f",
+                 dim, dim, dim == MODEL_INPUT_W ? "" : " (resized to the model input)",
                  r.preprocess_us / 1000.0, r.invoke_us / 1000.0,
-                 r.count > 0 ? r.values[0] : 0.0f, r.count > 1 ? r.values[1] : 0.0f);
+                 r.count > 0 ? r.values[0] * model_.keypointScale(dim) : 0.0f,
+                 r.count > 1 ? r.values[1] * model_.keypointScale(dim) : 0.0f);
         }
     }
 
@@ -262,12 +268,15 @@ void MessageHandler::handleInferenceImage(int fd, const WsMessage &msg)
     w.map(2);
     w.str("t");   w.uint(MSG_INFERENCE_RESULT);
     w.str("res");
+    // Keypoints in pixels of the image that was sent (0..dim). Always exactly
+    // one reply; res is empty on any failure.
     const size_t pairs = r.ok ? r.count / 2 : 0;
+    const float scale = pairs ? model_.keypointScale(dim) : 1.0f;
     w.array(pairs);
     for (size_t i = 0; i < pairs; i++) {
         w.array(2);
-        w.f32(r.values[2 * i]);
-        w.f32(r.values[2 * i + 1]);
+        w.f32(r.values[2 * i] * scale);
+        w.f32(r.values[2 * i + 1] * scale);
     }
     send(fd, w.size(), "INFERENCE_RESULT");
 }
@@ -281,6 +290,7 @@ bool MessageHandler::runLatencySample(int fd, bool idle, ModelResult *out)
         LOGE(LOG_HIGH, "Latency sample needs the model and the camera");
         return false;
     }
+    model_.waitCalibrated();
 
     // A dead frame now and then is normal (see cam_hal "incomplete frame").
     bool got = false;

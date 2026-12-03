@@ -258,15 +258,79 @@ esp_err_t WifiConnection::onWsRequest(httpd_req_t *req)
         }
     }
 
-    // First read only the header to learn the length.
+    // First read only the header to learn this frame's length, then read the
+    // whole frame in one go. Never part of one: that would desync the socket.
     httpd_ws_frame_t frame = {};
     esp_err_t err = httpd_ws_recv_frame(req, &frame, 0);
     if (err != ESP_OK) {
         LOGW(LOG_NORMAL, "fd %d: reading frame header failed: %s", fd, esp_err_to_name(err));
+        self->dropAssembly();
         return err;
     }
 
-    if (frame.len > WS_BIG_RX_BYTES || (frame.len > WS_MAX_RX_BYTES && self->bigBuf_ == nullptr)) {
+    const bool continuation = frame.type == HTTPD_WS_TYPE_CONTINUE;
+    if (continuation && !self->asm_.active) {
+        LOGW(LOG_NORMAL, "fd %d: continuation frame with no message started, closing", fd);
+        return ESP_FAIL;
+    }
+    if (!continuation && self->asm_.active) {
+        LOGW(LOG_NORMAL, "fd %d: new message before the fragmented one finished; dropping that one", fd);
+        self->dropAssembly();
+    }
+
+    // ---- Fragmented message: collect frames until the final one.
+    if (continuation || !frame.final) {
+        Assembly &a = self->asm_;
+        if (!continuation) {
+            a.buf = self->claimBig(&a.owned);
+            if (a.buf == nullptr) {
+                LOGE(LOG_HIGH, "fd %d: no memory for a fragmented message, closing", fd);
+                return ESP_FAIL;
+            }
+            a.active = true;
+            a.binary = frame.type == HTTPD_WS_TYPE_BINARY;
+            a.fd = fd;
+            a.len = 0;
+        }
+        if (a.len + frame.len > WS_BIG_RX_BYTES) {
+            LOGW(LOG_NORMAL, "fd %d: fragmented message over %u bytes, closing",
+                 fd, (unsigned)WS_BIG_RX_BYTES);
+            self->dropAssembly();
+            return ESP_FAIL;
+        }
+        if (frame.len > 0) {
+            frame.payload = a.buf + a.len;
+            err = httpd_ws_recv_frame(req, &frame, frame.len);
+            if (err != ESP_OK) {
+                LOGW(LOG_NORMAL, "fd %d: reading frame failed: %s", fd, esp_err_to_name(err));
+                self->dropAssembly();
+                return err;
+            }
+            a.len += frame.len;
+        }
+        if (!frame.final) {
+            return ESP_OK;   // more to come
+        }
+
+        WsMessage msg;
+        msg.fd = fd;
+        msg.len = a.len;
+        msg.big = a.buf;
+        msg.owned = a.owned;
+        const bool binary = a.binary;
+        a = Assembly();   // ownership moves to msg
+        if (!binary) {
+            LOGW(LOG_NORMAL, "fd %d: ignoring a fragmented non-binary message (%u bytes)",
+                 fd, (unsigned)msg.len);
+            self->release(msg);
+            return ESP_OK;
+        }
+        self->queueMessage(msg);
+        return ESP_OK;
+    }
+
+    // ---- Single-frame message (the usual case).
+    if (frame.len > WS_BIG_RX_BYTES) {
         LOGW(LOG_NORMAL, "fd %d: %u-byte frame is too big, closing", fd, (unsigned)frame.len);
         return ESP_FAIL;   // httpd closes the socket
     }
@@ -275,23 +339,16 @@ esp_err_t WifiConnection::onWsRequest(httpd_req_t *req)
     msg.fd = fd;
     msg.len = frame.len;
     msg.big = nullptr;
+    msg.owned = false;
 
     if (frame.len > WS_MAX_RX_BYTES) {
-        // One big buffer: the website sends one image and waits for the reply,
-        // so it is free again by the time the next one comes.
-        bool claimed = false;
-        taskENTER_CRITICAL(&self->clientLock_);
-        if (!self->bigBusy_) {
-            self->bigBusy_ = true;
-            claimed = true;
-        }
-        taskEXIT_CRITICAL(&self->clientLock_);
-        if (!claimed) {
-            LOGW(LOG_NORMAL, "fd %d: %u-byte frame while the previous big one is still being handled; closing",
-                 fd, (unsigned)frame.len);
+        msg.big = self->claimBig(&msg.owned);
+        if (msg.big == nullptr) {
+            // Can't read it and can't skip it cleanly: close, so the website
+            // sees a disconnect instead of waiting for a reply forever.
+            LOGE(LOG_HIGH, "fd %d: no memory for a %u-byte message, closing", fd, (unsigned)frame.len);
             return ESP_FAIL;
         }
-        msg.big = self->bigBuf_;
     }
 
     if (frame.len > 0) {
@@ -311,13 +368,64 @@ esp_err_t WifiConnection::onWsRequest(httpd_req_t *req)
         return ESP_OK;
     }
 
-    // Hand it to the main task. Never block the httpd task here.
-    if (xQueueSend(self->rxQueue_, &msg, 0) != pdTRUE) {
-        self->release(msg);
-        LOGW(LOG_NORMAL, "fd %d: busy, %u queued requests already; dropping this one",
-                 fd, (unsigned)WS_RX_QUEUE_LEN);
-    }
+    self->queueMessage(msg);
     return ESP_OK;
+}
+
+// Hands a complete message to the main task. Never blocks the httpd task.
+void WifiConnection::queueMessage(WsMessage &msg)
+{
+    if (xQueueSend(rxQueue_, &msg, 0) != pdTRUE) {
+        release(msg);
+        LOGW(LOG_NORMAL, "fd %d: busy, %u queued requests already; dropping this one",
+             msg.fd, (unsigned)WS_RX_QUEUE_LEN);
+    }
+}
+
+uint8_t *WifiConnection::claimBig(bool *owned)
+{
+    *owned = false;
+    if (bigBuf_ != nullptr) {
+        bool claimed = false;
+        taskENTER_CRITICAL(&clientLock_);
+        if (!bigBusy_) {
+            bigBusy_ = true;
+            claimed = true;
+        }
+        taskEXIT_CRITICAL(&clientLock_);
+        if (claimed) {
+            return bigBuf_;
+        }
+    }
+    // The preallocated buffer is still in use (or missing): the website only
+    // sends one image at a time, so this is rare. Try a fresh one.
+    uint8_t *buf = (uint8_t *)heap_caps_malloc(WS_BIG_RX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf != nullptr) {
+        *owned = true;
+    }
+    return buf;
+}
+
+void WifiConnection::releaseBig(uint8_t *buf, bool owned)
+{
+    if (buf == nullptr) {
+        return;
+    }
+    if (owned) {
+        free(buf);
+        return;
+    }
+    taskENTER_CRITICAL(&clientLock_);
+    bigBusy_ = false;
+    taskEXIT_CRITICAL(&clientLock_);
+}
+
+void WifiConnection::dropAssembly()
+{
+    if (asm_.active) {
+        releaseBig(asm_.buf, asm_.owned);
+    }
+    asm_ = Assembly();
 }
 
 bool WifiConnection::receive(WsMessage *out, TickType_t wait)
@@ -331,11 +439,7 @@ bool WifiConnection::receive(WsMessage *out, TickType_t wait)
 
 void WifiConnection::release(const WsMessage &msg)
 {
-    if (msg.big != nullptr) {
-        taskENTER_CRITICAL(&clientLock_);
-        bigBusy_ = false;
-        taskEXIT_CRITICAL(&clientLock_);
-    }
+    releaseBig(msg.big, msg.owned);
 }
 
 esp_err_t WifiConnection::send(int fd, const uint8_t *data, size_t len)
@@ -391,6 +495,10 @@ void WifiConnection::onSocketClose(httpd_handle_t hd, int sockfd)
             self->client_ = -1;
         }
         taskEXIT_CRITICAL(&self->clientLock_);
+        // A fragmented message from this socket will never be finished.
+        if (self->asm_.active && self->asm_.fd == sockfd) {
+            self->dropAssembly();
+        }
         if (was_client) {
             LOGI(LOG_NORMAL, "WebSocket client disconnected (fd %d)", sockfd);
         }

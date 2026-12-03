@@ -23,7 +23,9 @@ struct WsMessage;
 //                    { t: 3, exp }                BEGIN_EXPERIMENT  (exp 0 = accuracy,
 //                                                 1 = latency/energy: runs the
 //                                                 starting idle baseline right away)
-//                    { t: 4, dim, img }           INFERENCE_IMAGE   (accuracy)
+//                    { t: 4, dim, img }           INFERENCE_IMAGE   (accuracy; dim 96,
+//                                                 128, 160 or 224, resized to the model
+//                                                 input if different)
 //                    { t: 5 }                     SAMPLE_INFERENCE  (latency/energy)
 //                    { t: 6 }                     START_FINAL_IDLE  (latency/energy)
 //                    { t: 7 }                     END_EXPERIMENT
@@ -32,7 +34,9 @@ struct WsMessage;
 //                    { t: 102, dim, fmt, img,     MODEL_INFERENCE
 //                      res: [[x, y] x 21] }
 //                    { t: 103, lvl, msg }         SERIAL_LOG
-//                    { t: 104, res }              INFERENCE_RESULT  (reply to 4)
+//                    { t: 104, res }              INFERENCE_RESULT  (reply to 4, always
+//                                                 exactly one; res in 0..dim pixels of
+//                                                 the sent image, empty on failure)
 //                    { t: 105, pwr, nrg }         START_IDLE_END
 //                    { t: 106, pwr, nrg }         FINAL_IDLE_END
 //                    { t: 107, idle, inf_ms, pwr, LATENCY_ENERGY_RESULT (reply to 5,
