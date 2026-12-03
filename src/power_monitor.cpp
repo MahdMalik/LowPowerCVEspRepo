@@ -1,6 +1,7 @@
 #include "power_monitor.h"
 
 #include <inttypes.h>
+#include <math.h>
 
 #include "esp_log.h"
 #include "logger.h"
@@ -132,6 +133,16 @@ esp_err_t PowerMonitor::start(int core, int priority, uint32_t stack_bytes)
         return ESP_OK;
     }
 
+    esp_timer_create_args_t targs = {};
+    targs.callback = &PowerMonitor::timerCallback;
+    targs.arg = this;
+    targs.dispatch_method = ESP_TIMER_TASK;
+    targs.name = "power_tick";
+    if (esp_timer_create(&targs, &timer_) != ESP_OK) {
+        LOGE(LOG_HIGH, "Failed to create power sample timer!");
+        return ESP_ERR_NO_MEM;
+    }
+
     BaseType_t ok = xTaskCreatePinnedToCore(taskEntry, "power_task", stack_bytes,
                                             this, priority, &task_, core);
     if (ok != pdPASS) {
@@ -147,30 +158,51 @@ void PowerMonitor::taskEntry(void *arg)
     static_cast<PowerMonitor *>(arg)->taskLoop();
 }
 
+void PowerMonitor::timerCallback(void *arg)
+{
+    auto *self = static_cast<PowerMonitor *>(arg);
+    xTaskNotifyGive(self->task_);
+}
+
 void PowerMonitor::taskLoop()
 {
-    // Running totals live here; only the finished struct is copied under the lock.
-    PowerSample state;
-    TickType_t last_wake = xTaskGetTickCount();
-    // At least one tick, in case CONFIG_FREERTOS_HZ is below 100.
-    const TickType_t period = pdMS_TO_TICKS(POWER_SAMPLE_PERIOD_MS) > 0
-                                  ? pdMS_TO_TICKS(POWER_SAMPLE_PERIOD_MS) : 1;
+    PowerSample state;   // latest reading and counters; copied to latest_
+    uint32_t since_bus = POWER_BUS_V_EVERY;
 
     while (true) {
-        PowerSample reading;
-        const int64_t now = esp_timer_get_time();
+        // One wake per timer tick (or startWindow()). Ticks missed while a
+        // read was slow are dropped, not queued up.
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
-        if (readSample(&reading) == ESP_OK) {
-            // Integrate energy with the power measured now over the time since
-            // the previous good reading (rectangle rule).
-            if (state.valid) {
-                const double dt_s = (now - state.timestamp_us) / 1e6;
-                state.energy_mj += reading.power_mw * dt_s;
+        xSemaphoreTake(lock_, portMAX_DELAY);
+        const bool recording = recording_;
+        const bool first = recording && winCount_ == 0;
+        xSemaphoreGive(lock_);
+        if (!recording) {
+            continue;   // a late tick after stopWindow()
+        }
+
+        const int64_t now = esp_timer_get_time();
+        uint16_t raw;
+        bool ok = true;
+
+        if (first || since_bus >= POWER_BUS_V_EVERY || !state.valid) {
+            ok = readReg(INA226_REG_BUS_V, &raw) == ESP_OK;
+            if (ok) {
+                state.bus_v = raw * 0.00125f;   // 1.25 mV/LSB
+                since_bus = 0;
             }
-            state.bus_v = reading.bus_v;
-            state.shunt_mv = reading.shunt_mv;
-            state.current_ma = reading.current_ma;
-            state.power_mw = reading.power_mw;
+        }
+        if (ok) {
+            ok = readReg(INA226_REG_CURRENT, &raw) == ESP_OK;
+        }
+        since_bus++;
+
+        if (ok) {
+            state.current_ma = (int16_t)raw * (float)INA226_CURRENT_LSB_A * 1000.0f;
+            // |I|: the sign only says which way the shunt is wired.
+            state.power_mw = fabsf(state.current_ma) * state.bus_v;
+            state.shunt_mv = state.current_ma * (float)INA226_SHUNT_OHMS;
             state.timestamp_us = now;
             state.sample_count++;
             state.valid = true;
@@ -182,11 +214,65 @@ void PowerMonitor::taskLoop()
         }
 
         xSemaphoreTake(lock_, portMAX_DELAY);
+        if (recording_ && ok && now >= winStartUs_) {
+            const double p = state.power_mw;
+            if (winCount_ == 0) {
+                // Leading edge: window start -> first sample at this power.
+                winEnergyMj_ += p * ((now - winStartUs_) / 1e6);
+            } else {
+                // Trapezoid between this sample and the previous one.
+                winEnergyMj_ += 0.5 * (winLastMw_ + p) * ((now - winLastUs_) / 1e6);
+            }
+            winSumMw_ += p;
+            winCount_++;
+            winLastMw_ = (float)p;
+            winLastUs_ = now;
+        }
         latest_ = state;
         xSemaphoreGive(lock_);
-
-        vTaskDelayUntil(&last_wake, period);
     }
+}
+
+void PowerMonitor::startWindow()
+{
+    if (task_ == nullptr) {
+        return;
+    }
+    xSemaphoreTake(lock_, portMAX_DELAY);
+    recording_ = true;
+    winStartUs_ = esp_timer_get_time();
+    winLastUs_ = winStartUs_;
+    winLastMw_ = 0;
+    winSumMw_ = 0;
+    winEnergyMj_ = 0;
+    winCount_ = 0;
+    xSemaphoreGive(lock_);
+    xTaskNotifyGive(task_);   // take the first sample right away
+    esp_timer_start_periodic(timer_, POWER_SAMPLE_PERIOD_US);
+}
+
+PowerWindow PowerMonitor::stopWindow()
+{
+    PowerWindow w;
+    if (task_ == nullptr) {
+        return w;
+    }
+    esp_timer_stop(timer_);   // no more wakes until the next window
+    xSemaphoreTake(lock_, portMAX_DELAY);
+    const int64_t now = esp_timer_get_time();
+    if (recording_) {
+        recording_ = false;
+        w.duration_us = now - winStartUs_;
+        w.samples = winCount_;
+        if (winCount_ > 0) {
+            // Trailing edge: last sample -> window end at that power.
+            w.energy_mj = winEnergyMj_ + winLastMw_ * ((now - winLastUs_) / 1e6);
+            w.avg_power_mw = (float)(winSumMw_ / winCount_);
+            w.valid = true;
+        }
+    }
+    xSemaphoreGive(lock_);
+    return w;
 }
 
 PowerSample PowerMonitor::getData() const

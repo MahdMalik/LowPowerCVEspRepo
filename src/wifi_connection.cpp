@@ -9,6 +9,7 @@
 #include "esp_log.h"
 #include "logger.h"
 #include "esp_mac.h"
+#include "esp_heap_caps.h"
 #include "esp_netif.h"
 #include "esp_wifi.h"
 #include "nvs_flash.h"
@@ -32,6 +33,12 @@ esp_err_t WifiConnection::init(int core)
     }
     rxQueue_ = xQueueCreateStatic(WS_RX_QUEUE_LEN, sizeof(WsMessage), rxQueueStorage_, &rxQueueBuf_);
     sendLock_ = xSemaphoreCreateMutexStatic(&sendLockBuf_);
+
+    bigBuf_ = (uint8_t *)heap_caps_malloc(WS_BIG_RX_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (bigBuf_ == nullptr) {
+        LOGW(LOG_NORMAL, "No PSRAM for the %u-byte receive buffer; images from the website will be refused",
+             (unsigned)WS_BIG_RX_BYTES);
+    }
 
     // Wi-Fi keeps calibration data in NVS.
     esp_err_t err = nvs_flash_init();
@@ -259,23 +266,40 @@ esp_err_t WifiConnection::onWsRequest(httpd_req_t *req)
         return err;
     }
 
-    if (frame.len > WS_MAX_RX_BYTES) {
-        LOGW(LOG_NORMAL, "fd %d: %u-byte frame is over WS_MAX_RX_BYTES, closing",
-                 fd, (unsigned)frame.len);
+    if (frame.len > WS_BIG_RX_BYTES || (frame.len > WS_MAX_RX_BYTES && self->bigBuf_ == nullptr)) {
+        LOGW(LOG_NORMAL, "fd %d: %u-byte frame is too big, closing", fd, (unsigned)frame.len);
         return ESP_FAIL;   // httpd closes the socket
     }
 
-    uint8_t *buf = nullptr;
-    if (frame.len > 0) {
-        buf = (uint8_t *)malloc(frame.len);
-        if (buf == nullptr) {
-            return ESP_ERR_NO_MEM;
+    WsMessage msg;
+    msg.fd = fd;
+    msg.len = frame.len;
+    msg.big = nullptr;
+
+    if (frame.len > WS_MAX_RX_BYTES) {
+        // One big buffer: the website sends one image and waits for the reply,
+        // so it is free again by the time the next one comes.
+        bool claimed = false;
+        taskENTER_CRITICAL(&self->clientLock_);
+        if (!self->bigBusy_) {
+            self->bigBusy_ = true;
+            claimed = true;
         }
-        frame.payload = buf;
+        taskEXIT_CRITICAL(&self->clientLock_);
+        if (!claimed) {
+            LOGW(LOG_NORMAL, "fd %d: %u-byte frame while the previous big one is still being handled; closing",
+                 fd, (unsigned)frame.len);
+            return ESP_FAIL;
+        }
+        msg.big = self->bigBuf_;
+    }
+
+    if (frame.len > 0) {
+        frame.payload = msg.big != nullptr ? msg.big : msg.data;
         err = httpd_ws_recv_frame(req, &frame, frame.len);
         if (err != ESP_OK) {
             LOGW(LOG_NORMAL, "fd %d: reading frame failed: %s", fd, esp_err_to_name(err));
-            free(buf);
+            self->release(msg);
             return err;
         }
     }
@@ -283,20 +307,13 @@ esp_err_t WifiConnection::onWsRequest(httpd_req_t *req)
     if (frame.type != HTTPD_WS_TYPE_BINARY) {
         LOGW(LOG_NORMAL, "fd %d: ignoring %s frame (%u bytes); the protocol is binary MessagePack",
                  fd, frame.type == HTTPD_WS_TYPE_TEXT ? "text" : "non-binary", (unsigned)frame.len);
-        free(buf);
+        self->release(msg);
         return ESP_OK;
     }
 
     // Hand it to the main task. Never block the httpd task here.
-    WsMessage msg;
-    msg.fd = fd;
-    msg.len = (uint16_t)frame.len;
-    if (frame.len) {
-        memcpy(msg.data, buf, frame.len);
-    }
-    free(buf);
-
     if (xQueueSend(self->rxQueue_, &msg, 0) != pdTRUE) {
+        self->release(msg);
         LOGW(LOG_NORMAL, "fd %d: busy, %u queued requests already; dropping this one",
                  fd, (unsigned)WS_RX_QUEUE_LEN);
     }
@@ -310,6 +327,15 @@ bool WifiConnection::receive(WsMessage *out, TickType_t wait)
         return false;
     }
     return xQueueReceive(rxQueue_, out, wait) == pdTRUE;
+}
+
+void WifiConnection::release(const WsMessage &msg)
+{
+    if (msg.big != nullptr) {
+        taskENTER_CRITICAL(&clientLock_);
+        bigBusy_ = false;
+        taskEXIT_CRITICAL(&clientLock_);
+    }
 }
 
 esp_err_t WifiConnection::send(int fd, const uint8_t *data, size_t len)

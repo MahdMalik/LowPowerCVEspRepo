@@ -3,7 +3,7 @@ Blink + OV7670 Camera + INA226 power monitor + TFLite Micro hand-landmark infere
 
 Objects (all created here, live for the whole program):
 - I2CBus       shared I2C bus (GPIO8 SDA / GPIO9 SCL) for camera SCCB + INA226
-- PowerMonitor INA226, sampled every 10 ms by its own task, integrates energy
+- PowerMonitor INA226, sampled every 10 ms during each inference window
 - Camera       OV7670, QVGA RGB565 frames in PSRAM, crop/convert to model input
 - Model        TFLite Micro; capture -> preprocess -> Invoke, keeps last result
 - StatusLed    original Blink Example LED, toggled by its own task
@@ -14,10 +14,10 @@ Tasks:
 - inference   (core 1) owned by Model; runs only Invoke(), woken per frame
 - frame_task  (core 0) waits for a website request, then capture (+ inference
                        on core 1), reply, log. Without Wi-Fi: runs in a loop.
-- power_task  (core 0) INA226 sampling
+- power_task  (core 0) INA226 sampling, only while a window is open
 - blink_task  (core 0) LED heartbeat
 - wifi + httpd (core 0) Wi-Fi driver, lwIP and the WebSocket server
-- main task   (core 0) setup, then logs power once per second
+- main task   (core 0) setup, then ends
 */
 
 #include <stdio.h>
@@ -55,17 +55,6 @@ static MessageHandler s_handler(s_wifi, s_camera, s_model);
 // Frame loop (core 0)
 // --------------------------------------------------
 
-static void log_power_suffix(char *buf, size_t len)
-{
-    if (!s_power.running()) {
-        buf[0] = '\0';
-        return;
-    }
-    PowerSample p = s_power.getData();
-    snprintf(buf, len, " | Now: %.1f mW %.2f mA | Total: %.1f mJ",
-             p.power_mw, p.current_ma, p.energy_mj);
-}
-
 static void frame_task(void *pvParameters)
 {
 #if ENABLE_INFERENCE
@@ -90,7 +79,6 @@ static void frame_task(void *pvParameters)
     // as before, so the board can still be benchmarked on its own.
     LOGW(LOG_NORMAL, "No website link: running %s continuously",
              s_model.ready() ? "inference" : "the camera");
-    char power_str[96];
     uint32_t frames = 0;
 
     while (true) {
@@ -112,10 +100,9 @@ static void frame_task(void *pvParameters)
             frames++;
 
             if (frames % 30 == 0) {
-                log_power_suffix(power_str, sizeof(power_str));
                 LOGI(LOG_LOW, "Camera-only: %" PRIu32 " frames OK, last grab %.1f ms, "
-                              "grab failures %" PRIu32 "%s",
-                         frames, s_camera.lastGrabUs() / 1000.0, s_camera.failures(), power_str);
+                              "grab failures %" PRIu32,
+                         frames, s_camera.lastGrabUs() / 1000.0, s_camera.failures());
             }
         }
         // Let lower-priority tasks run between frames.
@@ -197,21 +184,6 @@ extern "C" void app_main(void)
 
     s_led.startBlinkTask(HOUSEKEEPING_CORE, BLINK_TASK_PRIO, BLINK_TASK_STACK);
 
-    // Idle-time power log, once per second (the per-frame log has the
-    // inference numbers).
-    while (true) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
-
-        if (!s_power.running()) {
-            continue;
-        }
-        PowerSample p = s_power.getData();
-        if (p.valid) {
-            LOGI(LOG_LOW,
-                     "INA226 | Bus: %.3f V | Shunt: %.3f mV | Current: %.2f mA | Power: %.1f mW | "
-                     "Energy: %.1f mJ | Samples: %" PRIu32 " | Read errors: %" PRIu32,
-                     p.bus_v, p.shunt_mv, p.current_ma, p.power_mw,
-                     p.energy_mj, p.sample_count, p.error_count);
-        }
-    }
+    // Power is only sampled during inference windows now (see PowerMonitor),
+    // so there is no idle power log. Setup is done; this task can end.
 }

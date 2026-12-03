@@ -72,6 +72,11 @@ void MsgPackWriter::uint(uint32_t v)
     else                { put8(0xce); put32(v); }       // uint 32
 }
 
+void MsgPackWriter::boolean(bool v)
+{
+    put8(v ? 0xc3 : 0xc2);
+}
+
 void MsgPackWriter::f32(float v)
 {
     uint32_t bits;
@@ -202,6 +207,42 @@ items:
 }
 
 }  // namespace
+
+// Positions r just after `key`'s string in the top-level map; false if missing.
+static bool find_key(Reader &r, const char *key)
+{
+    uint32_t entries;
+    if (!read_map_header(r, &entries)) return false;
+
+    const size_t key_len = strlen(key);
+    for (uint32_t i = 0; i < entries; i++) {
+        const char *k;
+        uint32_t k_len;
+        if (!read_str(r, &k, &k_len)) return false;   // only string keys are supported
+        if (k_len == key_len && memcmp(k, key, key_len) == 0) return true;
+        if (!skip_value(r, 0)) return false;
+    }
+    return false;
+}
+
+bool msgpack_map_get_bin(const uint8_t *data, size_t len, const char *key,
+                         const uint8_t **out, uint32_t *out_len)
+{
+    Reader r{data, data + len};
+    if (!find_key(r, key)) return false;
+
+    uint32_t tag, n;
+    if (!r.u8(&tag)) return false;
+    if ((tag & 0xe0) == 0xa0)           n = tag & 0x1f;                       // fixstr
+    else if (tag == 0xc4 || tag == 0xd9) { if (!r.u8(&n)) return false; }   // bin8 / str8
+    else if (tag == 0xc5 || tag == 0xda) { if (!r.u16(&n)) return false; }  // bin16 / str16
+    else if (tag == 0xc6 || tag == 0xdb) { if (!r.u32(&n)) return false; }  // bin32 / str32
+    else return false;
+    if (!r.have(n)) return false;
+    *out = r.p;
+    *out_len = n;
+    return true;
+}
 
 bool msgpack_map_get_uint(const uint8_t *data, size_t len, const char *key, uint32_t *out)
 {

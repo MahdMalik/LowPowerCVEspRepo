@@ -44,21 +44,28 @@ extern const unsigned int g_model_len;
 // (one line per op, so long for big models).
 #define MODEL_PRINT_MEMORY_TIMELINE 0
 
-// Result of one runInference() call.
+// At startup the Model runs this many inferences on random input and keeps
+// the mean Invoke() time. Idle-baseline runs sleep that long on the inference
+// core instead of running the model ("simulated inference").
+#define MODEL_LATENCY_CALIBRATION_RUNS 2
+
+// Result of one inference (real or simulated).
 struct ModelResult {
     bool ok = false;               // false if capture, preprocess or Invoke failed
     bool captured = false;         // false if the camera gave no frame
+    bool simulated = false;        // slept instead of Invoke() (idle baseline)
     float values[MODEL_OUTPUT_COUNT] = {};
     size_t count = 0;              // valid entries in values[]
 
     int64_t cam_us = 0;            // frame grab (includes waiting for a frame)
     int64_t preprocess_us = 0;
-    int64_t invoke_us = 0;
+    int64_t invoke_us = 0;         // Invoke() time, or the simulated sleep
 
-    // Only filled when a running PowerMonitor was passed to the Model.
+    // Only filled when a running PowerMonitor was passed to the Model. The
+    // power window is open exactly while Invoke() (or the sleep) runs.
     bool energy_valid = false;
-    double invoke_energy_mj = 0;   // energy used during Invoke()
-    float invoke_avg_power_mw = 0;
+    double invoke_energy_mj = 0;   // trapezoidal energy over the window
+    float invoke_avg_power_mw = 0; // mean of the power samples in the window
 
     uint32_t frame = 0;            // runInference() calls so far
     uint32_t cam_failures = 0;
@@ -94,7 +101,18 @@ public:
     // Same, but uses the frame the Camera already holds (camera.getFrame()
     // was called by the caller). Releases that frame. Lets the caller also
     // copy the image before the model runs.
-    ModelResult runOnHeldFrame();
+    //
+    // simulate = true: preprocess as usual, but the inference core sleeps
+    // for simulatedInvokeUs() instead of running the model (power is still
+    // recorded over that window). No outputs.
+    ModelResult runOnHeldFrame(bool simulate = false);
+
+    // Runs the model on an RGB888 image (w x h, row-major, R,G,B per pixel)
+    // instead of a camera frame. w x h must match the model input.
+    ModelResult runOnRgb888(const uint8_t *rgb, size_t w, size_t h);
+
+    // Mean Invoke() time measured at startup on random input.
+    int64_t simulatedInvokeUs() const { return simInvokeUs_; }
 
     // One log line: timings, energy, failures, first outputs, current power.
     void logResult(const ModelResult &r) const;
@@ -109,6 +127,9 @@ private:
     static void workerEntry(void *arg);
     void workerLoop();
     bool setupInterpreter();
+    void calibrateLatency();
+    void execute(ModelResult &r, bool simulate);   // hand to the worker, wait
+    void sleepUs(int64_t us) const;
     void printPeakMemory(const tflite::Model *model) const;
     float readOutput(int i) const;
 
@@ -133,4 +154,6 @@ private:
     SemaphoreHandle_t done_ = nullptr;
     StaticSemaphore_t doneBuf_;
     ModelResult job_;   // shared with the worker; handed over via the semaphores
+    bool simulate_ = false;   // with job_: sleep instead of Invoke()
+    int64_t simInvokeUs_ = 0;
 };

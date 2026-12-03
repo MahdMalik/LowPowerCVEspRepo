@@ -98,6 +98,20 @@ bool Camera::getFrame()
     return true;
 }
 
+float Camera::measureFps()
+{
+    if (!getFrame()) {
+        return 0;
+    }
+    const int64_t t1 = (int64_t)fb_->timestamp.tv_sec * 1000000 + fb_->timestamp.tv_usec;
+    if (!getFrame()) {
+        return 0;
+    }
+    const int64_t t2 = (int64_t)fb_->timestamp.tv_sec * 1000000 + fb_->timestamp.tv_usec;
+    releaseFrame();
+    return t2 > t1 ? 1e6f / (float)(t2 - t1) : 0;
+}
+
 void Camera::releaseFrame()
 {
     if (fb_ != nullptr) {

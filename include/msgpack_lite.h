@@ -17,6 +17,7 @@ public:
     void str(const char *s);
     void uint(uint32_t v);
     void f32(float v);
+    void boolean(bool v);
 
     // Writes a bin header for `len` bytes and returns where those bytes go,
     // so the caller can fill them in place (no extra copy). nullptr if full.
@@ -41,3 +42,7 @@ private:
 // if it is a non-negative integer. Returns false if the data is not a map, the
 // key is missing, or the value has another type.
 bool msgpack_map_get_uint(const uint8_t *data, size_t len, const char *key, uint32_t *out);
+
+// Same for a bin (or str) value: *out points into `data`, *out_len is its size.
+bool msgpack_map_get_bin(const uint8_t *data, size_t len, const char *key,
+                         const uint8_t **out, uint32_t *out_len);

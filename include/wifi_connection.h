@@ -25,8 +25,12 @@
 #define WS_SERVER_PORT      80
 #define WS_URI              "/ws"
 
-// Incoming frames larger than this close the socket (website commands are tiny).
+// Incoming frames up to this size are copied into the queue entry.
 #define WS_MAX_RX_BYTES     256
+// Bigger frames (INFERENCE_IMAGE: a 224x224 RGB888 image, ~150 KB) go into one
+// PSRAM buffer, so only one big message can be waiting at a time. Frames
+// larger than this close the socket.
+#define WS_BIG_RX_BYTES     (224 * 224 * 3 + 1024)
 // Incoming messages waiting for the main task. Requests that arrive while it
 // is busy (an inference takes seconds) wait here; beyond this they are dropped.
 #define WS_RX_QUEUE_LEN     4
@@ -44,8 +48,11 @@
 // One incoming WebSocket frame, as queued for the main task.
 struct WsMessage {
     int fd;                          // socket it came from; reply to this
-    uint16_t len;
-    uint8_t data[WS_MAX_RX_BYTES];
+    uint32_t len;
+    uint8_t *big;                    // the big-frame buffer, or nullptr
+    uint8_t data[WS_MAX_RX_BYTES];   // small frames live here
+
+    const uint8_t *payload() const { return big != nullptr ? big : data; }
 };
 
 // Wi-Fi SoftAP + HTTP server with a WebSocket endpoint for the website.
@@ -70,6 +77,9 @@ public:
 
     // Blocks until a message arrives (or `wait` ticks pass). Returns false on timeout.
     bool receive(WsMessage *out, TickType_t wait = portMAX_DELAY);
+    // Call when done with a received message: frees the big-frame buffer
+    // for the next big message. Harmless for small ones.
+    void release(const WsMessage &msg);
 
     // Sends one binary frame to the client on fd. Blocks until it is all
     // sent. ESP_ERR_INVALID_STATE if fd is not (or no longer) the client.
@@ -90,6 +100,9 @@ private:
     bool isClient(int fd) const;
 
     httpd_handle_t server_ = nullptr;
+
+    uint8_t *bigBuf_ = nullptr;      // WS_BIG_RX_BYTES in PSRAM
+    bool bigBusy_ = false;           // guarded by clientLock_
 
     SemaphoreHandle_t sendLock_ = nullptr;
     StaticSemaphore_t sendLockBuf_;

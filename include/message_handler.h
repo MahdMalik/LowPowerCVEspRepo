@@ -9,6 +9,7 @@
 
 class WifiConnection;
 class Camera;
+struct WsMessage;
 
 // --------------------------------------------------
 // Website protocol
@@ -19,11 +20,31 @@ class Camera;
 //
 //   website -> esp   { t: 1 }                     GET_CAMERA_FRAME
 //                    { t: 2 }                     GET_MODEL_INFERENCE
+//                    { t: 3, exp }                BEGIN_EXPERIMENT  (exp 0 = accuracy,
+//                                                 1 = latency/energy: runs the
+//                                                 starting idle baseline right away)
+//                    { t: 4, dim, img }           INFERENCE_IMAGE   (accuracy)
+//                    { t: 5 }                     SAMPLE_INFERENCE  (latency/energy)
+//                    { t: 6 }                     START_FINAL_IDLE  (latency/energy)
+//                    { t: 7 }                     END_EXPERIMENT
 //
 //   esp -> website   { t: 101, dim, fmt, img }    CAMERA_FRAME
 //                    { t: 102, dim, fmt, img,     MODEL_INFERENCE
 //                      res: [[x, y] x 21] }
 //                    { t: 103, lvl, msg }         SERIAL_LOG
+//                    { t: 104, res }              INFERENCE_RESULT  (reply to 4)
+//                    { t: 105, pwr, nrg }         START_IDLE_END
+//                    { t: 106, pwr, nrg }         FINAL_IDLE_END
+//                    { t: 107, idle, inf_ms, pwr, LATENCY_ENERGY_RESULT (reply to 5,
+//                      nrg, pre_ms, fps }         and one per simulated inference
+//                                                 during the idle baselines, idle=true)
+//
+//   pwr     mean power (mW) of the samples taken while the model ran
+//   nrg     energy (mJ) over that window, trapezoidal integration
+//   inf_ms  model time (the simulated sleep when idle=true)
+//   pre_ms  camera frame -> model input (crop + convert)
+//   fps     rate the camera delivers frames, measured right after inference
+//   START/FINAL_IDLE_END pwr, nrg: mean of the idle=true results before it
 //
 //   dim  side of the square image (the center crop the model sees)
 //   fmt  "rgb888": img is dim*dim*3 bytes, R,G,B per pixel, row by row
@@ -34,10 +55,19 @@ class Camera;
 enum MsgType : uint32_t {
     MSG_GET_CAMERA_FRAME    = 1,
     MSG_GET_MODEL_INFERENCE = 2,
+    MSG_BEGIN_EXPERIMENT    = 3,
+    MSG_INFERENCE_IMAGE     = 4,
+    MSG_SAMPLE_INFERENCE    = 5,
+    MSG_START_FINAL_IDLE    = 6,
+    MSG_END_EXPERIMENT      = 7,
 
     MSG_CAMERA_FRAME        = 101,
     MSG_MODEL_INFERENCE     = 102,
     MSG_SERIAL_LOG          = 103,   // sent by Logger, see logger.h
+    MSG_INFERENCE_RESULT    = 104,
+    MSG_START_IDLE_END      = 105,
+    MSG_FINAL_IDLE_END      = 106,
+    MSG_LATENCY_ENERGY_RESULT = 107,
 };
 
 static_assert(MODEL_INPUT_W == MODEL_INPUT_H, "the protocol sends square images (one dim)");
@@ -46,6 +76,17 @@ static_assert(MODEL_INPUT_W == MODEL_INPUT_H, "the protocol sends square images 
 #define MSG_IMAGE_BYTES  (MSG_IMAGE_DIM * MSG_IMAGE_DIM * 3)
 // Room for the image plus the map, keys and keypoints.
 #define MSG_TX_BUFFER_BYTES (MSG_IMAGE_BYTES + 1024)
+
+// BEGIN_EXPERIMENT exp values.
+#define EXP_ACCURACY        0
+#define EXP_LATENCY_ENERGY  1
+
+// Idle baselines: simulated inferences (camera + preprocess + sleep on the
+// inference core + result sent) until this long has passed AND at least
+// this many have run. The website gives up on START/FINAL_IDLE_END after
+// 30 s, so keep MIN_SAMPLES x simulated time well below that.
+#define IDLE_BASELINE_MS           10000
+#define IDLE_BASELINE_MIN_SAMPLES  2
 
 // Waits for requests from the website and answers them. One method per
 // request type; add a case to waitAndHandle() and a handleX() for each new
@@ -69,6 +110,15 @@ public:
 private:
     void handleGetCameraFrame(int fd);
     void handleGetModelInference(int fd);
+    void handleBeginExperiment(int fd, const WsMessage &msg);
+    void handleInferenceImage(int fd, const WsMessage &msg);
+    void handleEndExperiment();
+
+    // Capture + preprocess + inference (or the simulated one) + fps, then
+    // LATENCY_ENERGY_RESULT. Returns false if nothing was sent.
+    bool runLatencySample(int fd, bool idle, ModelResult *out);
+    // Simulated inferences for IDLE_BASELINE_MS, then endType with the means.
+    void runIdleBaseline(int fd, uint32_t endType, const char *name);
 
     void send(int fd, size_t len, const char *what);
 
@@ -77,4 +127,5 @@ private:
     Model &model_;
 
     uint8_t *tx_ = nullptr;   // MSG_TX_BUFFER_BYTES, reused for every reply
+    int experiment_ = -1;     // EXP_* while an experiment runs, else -1
 };

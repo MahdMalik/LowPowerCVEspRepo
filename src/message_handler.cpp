@@ -40,9 +40,10 @@ void MessageHandler::waitAndHandle()
     }
 
     uint32_t type = 0;
-    if (!msgpack_map_get_uint(msg.data, msg.len, "t", &type)) {
+    if (!msgpack_map_get_uint(msg.payload(), msg.len, "t", &type)) {
         LOGW(LOG_NORMAL, "fd %d: %u-byte message is not a MessagePack map with an integer \"t\"",
                  msg.fd, (unsigned)msg.len);
+        wifi_.release(msg);
         return;
     }
 
@@ -55,10 +56,32 @@ void MessageHandler::waitAndHandle()
         LOGI(LOG_LOW, "fd %d: GET_MODEL_INFERENCE", msg.fd);
         handleGetModelInference(msg.fd);
         break;
+    case MSG_BEGIN_EXPERIMENT:
+        handleBeginExperiment(msg.fd, msg);
+        break;
+    case MSG_INFERENCE_IMAGE:
+        handleInferenceImage(msg.fd, msg);
+        break;
+    case MSG_SAMPLE_INFERENCE:
+        LOGI(LOG_LOW, "fd %d: SAMPLE_INFERENCE", msg.fd);
+        if (experiment_ != EXP_LATENCY_ENERGY) {
+            LOGW(LOG_NORMAL, "SAMPLE_INFERENCE outside a latency/energy experiment; running it anyway");
+        }
+        if (!runLatencySample(msg.fd, false, nullptr)) {
+            LOGE(LOG_HIGH, "SAMPLE_INFERENCE failed; no reply");
+        }
+        break;
+    case MSG_START_FINAL_IDLE:
+        runIdleBaseline(msg.fd, MSG_FINAL_IDLE_END, "Final");
+        break;
+    case MSG_END_EXPERIMENT:
+        handleEndExperiment();
+        break;
     default:
         LOGW(LOG_NORMAL, "fd %d: unknown message type %" PRIu32, msg.fd, type);
         break;
     }
+    wifi_.release(msg);
 }
 
 // Capture -> crop to RGB888 -> CAMERA_FRAME.
@@ -162,4 +185,179 @@ void MessageHandler::send(int fd, size_t len, const char *what)
     } else {
         LOGW(LOG_LOW, "fd %d: sending %s failed: %s", fd, what, esp_err_to_name(err));
     }
+}
+
+// --------------------------------------------------
+// Experiments
+// --------------------------------------------------
+
+void MessageHandler::handleBeginExperiment(int fd, const WsMessage &msg)
+{
+    uint32_t exp = 0;
+    if (!msgpack_map_get_uint(msg.payload(), msg.len, "exp", &exp) ||
+        (exp != EXP_ACCURACY && exp != EXP_LATENCY_ENERGY)) {
+        LOGW(LOG_NORMAL, "BEGIN_EXPERIMENT without a valid \"exp\"; ignored");
+        return;
+    }
+    if (!model_.ready()) {
+        LOGE(LOG_HIGH, "BEGIN_EXPERIMENT but the model is not loaded");
+    }
+    experiment_ = (int)exp;
+
+    if (exp == EXP_ACCURACY) {
+        LOGI(LOG_NORMAL, "Accuracy experiment started (images come from the website)");
+        return;
+    }
+    LOGI(LOG_NORMAL, "Latency/energy experiment started; starting idle baseline "
+                     "(simulated inference: %.1f ms)", model_.simulatedInvokeUs() / 1000.0);
+    runIdleBaseline(fd, MSG_START_IDLE_END, "Starting");
+}
+
+void MessageHandler::handleEndExperiment()
+{
+    if (experiment_ < 0) {
+        LOGI(LOG_LOW, "END_EXPERIMENT with no experiment running");
+        return;
+    }
+    LOGI(LOG_NORMAL, "%s experiment ended",
+         experiment_ == EXP_ACCURACY ? "Accuracy" : "Latency/energy");
+    experiment_ = -1;
+}
+
+// Accuracy: run the model on the website's image (the camera is not used)
+// and reply with the keypoints. On any failure the reply has an empty res, so
+// the website records a miss and moves on instead of timing out.
+void MessageHandler::handleInferenceImage(int fd, const WsMessage &msg)
+{
+    uint32_t dim = 0;
+    const uint8_t *img = nullptr;
+    uint32_t img_len = 0;
+    ModelResult r;
+
+    if (experiment_ != EXP_ACCURACY) {
+        LOGW(LOG_NORMAL, "INFERENCE_IMAGE outside an accuracy experiment; running it anyway");
+    }
+
+    if (!msgpack_map_get_uint(msg.payload(), msg.len, "dim", &dim) ||
+        !msgpack_map_get_bin(msg.payload(), msg.len, "img", &img, &img_len)) {
+        LOGE(LOG_HIGH, "INFERENCE_IMAGE without dim/img");
+    } else if (dim != MODEL_INPUT_W || dim != MODEL_INPUT_H || img_len != dim * dim * 3) {
+        LOGE(LOG_HIGH, "INFERENCE_IMAGE is %" PRIu32 "x%" PRIu32 " with %" PRIu32
+                       " bytes; the model needs %dx%d RGB888 (%d bytes)",
+             dim, dim, img_len, MODEL_INPUT_W, MODEL_INPUT_H, MODEL_INPUT_W * MODEL_INPUT_H * 3);
+    } else if (!model_.ready()) {
+        LOGE(LOG_HIGH, "INFERENCE_IMAGE but the model is not loaded");
+    } else {
+        r = model_.runOnRgb888(img, dim, dim);
+        if (!r.ok) {
+            LOGE(LOG_HIGH, "Inference on the website image failed");
+        } else {
+            LOGI(LOG_NORMAL, "Accuracy image | Convert: %.1f ms | Model: %.1f ms | Out[0..1]: %.2f %.2f",
+                 r.preprocess_us / 1000.0, r.invoke_us / 1000.0,
+                 r.count > 0 ? r.values[0] : 0.0f, r.count > 1 ? r.values[1] : 0.0f);
+        }
+    }
+
+    MsgPackWriter w(tx_, MSG_TX_BUFFER_BYTES);
+    w.map(2);
+    w.str("t");   w.uint(MSG_INFERENCE_RESULT);
+    w.str("res");
+    const size_t pairs = r.ok ? r.count / 2 : 0;
+    w.array(pairs);
+    for (size_t i = 0; i < pairs; i++) {
+        w.array(2);
+        w.f32(r.values[2 * i]);
+        w.f32(r.values[2 * i + 1]);
+    }
+    send(fd, w.size(), "INFERENCE_RESULT");
+}
+
+// One latency/energy data point. idle = true runs everything the same except
+// that the inference core sleeps for the calibrated model time instead of
+// running the model. The model output is not used either way.
+bool MessageHandler::runLatencySample(int fd, bool idle, ModelResult *out)
+{
+    if (!model_.ready() || !camera_.ready()) {
+        LOGE(LOG_HIGH, "Latency sample needs the model and the camera");
+        return false;
+    }
+
+    // A dead frame now and then is normal (see cam_hal "incomplete frame").
+    bool got = false;
+    for (int attempt = 0; attempt < 3 && !got; attempt++) {
+        got = camera_.getFrame();
+    }
+    if (!got) {
+        LOGE(LOG_HIGH, "Camera gave no frame");
+        return false;
+    }
+
+    const ModelResult r = model_.runOnHeldFrame(idle);   // releases the frame
+    if (!r.ok) {
+        LOGE(LOG_HIGH, "%s failed", idle ? "Simulated inference" : "Inference");
+        return false;
+    }
+    const float fps = camera_.measureFps();
+    model_.logResult(r);
+
+    MsgPackWriter w(tx_, MSG_TX_BUFFER_BYTES);
+    w.map(7);
+    w.str("t");      w.uint(MSG_LATENCY_ENERGY_RESULT);
+    w.str("idle");   w.boolean(idle);
+    w.str("inf_ms"); w.f32(r.invoke_us / 1000.0f);
+    w.str("pwr");    w.f32(r.energy_valid ? r.invoke_avg_power_mw : 0.0f);
+    w.str("nrg");    w.f32(r.energy_valid ? (float)r.invoke_energy_mj : 0.0f);
+    w.str("pre_ms"); w.f32(r.preprocess_us / 1000.0f);
+    w.str("fps");    w.f32(fps);
+    if (!r.energy_valid) {
+        LOGW(LOG_NORMAL, "No power samples in this window (power monitor off?); pwr/nrg sent as 0");
+    }
+    send(fd, w.size(), "LATENCY_ENERGY_RESULT");
+
+    if (out != nullptr) {
+        *out = r;
+    }
+    return true;
+}
+
+void MessageHandler::runIdleBaseline(int fd, uint32_t endType, const char *name)
+{
+    const int64_t start = esp_timer_get_time();
+    uint32_t runs = 0, with_power = 0, failures = 0;
+    double sum_pwr = 0, sum_nrg = 0;
+
+    while (runs < IDLE_BASELINE_MIN_SAMPLES ||
+           esp_timer_get_time() - start < (int64_t)IDLE_BASELINE_MS * 1000) {
+        if (wifi_.clientFd() != fd) {
+            LOGW(LOG_NORMAL, "%s idle baseline stopped: the website disconnected", name);
+            return;
+        }
+        ModelResult r;
+        if (!runLatencySample(fd, true, &r)) {
+            if (++failures >= 3) {
+                LOGE(LOG_HIGH, "%s idle baseline: 3 failed samples, giving up", name);
+                break;
+            }
+            continue;
+        }
+        runs++;
+        if (r.energy_valid) {
+            with_power++;
+            sum_pwr += r.invoke_avg_power_mw;
+            sum_nrg += r.invoke_energy_mj;
+        }
+    }
+
+    const float pwr = with_power ? (float)(sum_pwr / with_power) : 0.0f;
+    const float nrg = with_power ? (float)(sum_nrg / with_power) : 0.0f;
+    LOGI(LOG_NORMAL, "%s idle baseline: %" PRIu32 " simulated inferences in %.1f s | "
+                     "mean %.1f mW, %.1f mJ per inference window",
+         name, runs, (esp_timer_get_time() - start) / 1e6, pwr, nrg);
+
+    MsgPackWriter w(tx_, MSG_TX_BUFFER_BYTES);
+    w.map(3);
+    w.str("t");   w.uint(endType);
+    w.str("pwr"); w.f32(pwr);
+    w.str("nrg"); w.f32(nrg);
+    send(fd, w.size(), endType == MSG_START_IDLE_END ? "START_IDLE_END" : "FINAL_IDLE_END");
 }

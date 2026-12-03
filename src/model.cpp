@@ -11,6 +11,9 @@
 #include "esp_log.h"
 #include "logger.h"
 #include "esp_timer.h"
+#include "esp_random.h"
+#include "esp_rom_sys.h"
+#include <math.h>
 
 #include "tensorflow/lite/micro/flatbuffer_utils.h"
 #include "tensorflow/lite/micro/micro_mutable_op_resolver.h"
@@ -225,50 +228,119 @@ void Model::workerEntry(void *arg)
     static_cast<Model *>(arg)->workerLoop();
 }
 
-// Runs on the inference core. Sleeps on start_, runs one Invoke(), gives
-// done_, repeat. Nothing else is scheduled on that core.
+// Busy-free wait on the inference core: ticks for the bulk, then a short spin
+// for the part below one tick (FreeRTOS ticks are 10 ms here).
+void Model::sleepUs(int64_t us) const
+{
+    const int64_t end = esp_timer_get_time() + us;
+    const int64_t tick_us = 1000000 / configTICK_RATE_HZ;
+    int64_t left = us;
+    if (left > tick_us) {
+        vTaskDelay((TickType_t)(left / tick_us));
+    }
+    while ((left = end - esp_timer_get_time()) > 0) {
+        esp_rom_delay_us(left > 1000 ? 1000 : (uint32_t)left);
+    }
+}
+
+// Runs Invoke() on random input a few times and keeps the mean time. Called
+// once on the worker, after setup.
+void Model::calibrateLatency()
+{
+    const size_t n = input_->bytes / (input_->type == kTfLiteFloat32 ? sizeof(float) : 1);
+    int64_t total = 0;
+    int runs = 0;
+
+    for (int i = 0; i < MODEL_LATENCY_CALIBRATION_RUNS; i++) {
+        if (input_->type == kTfLiteFloat32) {
+            for (size_t k = 0; k < n; k++) {
+                input_->data.f[k] = (esp_random() & 0xFFFF) / 65535.0f;
+            }
+        } else {
+            esp_fill_random(input_->data.int8, n);
+        }
+        const int64_t t0 = esp_timer_get_time();
+        const TfLiteStatus st = interp_->Invoke();
+        const int64_t dt = esp_timer_get_time() - t0;
+        if (st == kTfLiteOk) {
+            total += dt;
+            runs++;
+        }
+    }
+
+    simInvokeUs_ = runs > 0 ? total / runs : 0;
+    LOGI(LOG_NORMAL, "Latency calibration: %d runs on random input, mean %.1f ms "
+                     "(used as the simulated inference time)",
+         runs, simInvokeUs_ / 1000.0);
+}
+
+// Runs on the inference core. Sleeps on start_, runs one Invoke() (or the
+// simulated sleep) inside a power window, gives done_, repeat. Nothing else
+// is scheduled on that core.
 void Model::workerLoop()
 {
     const bool ok = setupInterpreter();
-    xSemaphoreGive(done_);   // wake init()
+    xSemaphoreGive(done_);   // wake init(): the frame task can serve requests now
     if (!ok) {
         vTaskDelete(NULL);
         return;
     }
 
+    // The calibration takes a few full inferences. It runs after init() has
+    // returned, so camera requests are answered meanwhile; a model request
+    // that arrives now simply waits until it is done (this task takes jobs in
+    // order), and a simulated one therefore always sees the measured time.
+    calibrateLatency();
+
     while (true) {
         xSemaphoreTake(start_, portMAX_DELAY);
 
         ModelResult &r = job_;
+        const bool simulate = simulate_;
         const bool measure = power_ != nullptr && power_->running();
-        PowerSample before;
-        if (measure) before = power_->getData();
 
+        if (measure) power_->startWindow();
         const int64_t t0 = esp_timer_get_time();
-        const TfLiteStatus status = interp_->Invoke();
+        TfLiteStatus status = kTfLiteOk;
+        if (simulate) {
+            sleepUs(simInvokeUs_);
+        } else {
+            status = interp_->Invoke();
+        }
         r.invoke_us = esp_timer_get_time() - t0;
-
         if (measure) {
-            const PowerSample after = power_->getData();
-            if (before.valid && after.valid && after.timestamp_us > before.timestamp_us) {
+            const PowerWindow w = power_->stopWindow();
+            if (w.valid) {
                 r.energy_valid = true;
-                r.invoke_energy_mj = after.energy_mj - before.energy_mj;
-                // Average over the window the energy was actually integrated over.
-                r.invoke_avg_power_mw = (float)(r.invoke_energy_mj /
-                    ((after.timestamp_us - before.timestamp_us) / 1e6));
+                r.invoke_energy_mj = w.energy_mj;
+                r.invoke_avg_power_mw = w.avg_power_mw;
             }
         }
 
+        r.simulated = simulate;
         if (status == kTfLiteOk) {
             r.ok = true;
-            r.count = outputCount_;
-            for (size_t i = 0; i < outputCount_; i++) {
-                r.values[i] = readOutput((int)i);
+            if (!simulate) {
+                r.count = outputCount_;
+                for (size_t i = 0; i < outputCount_; i++) {
+                    r.values[i] = readOutput((int)i);
+                }
             }
         }
 
         xSemaphoreGive(done_);
     }
+}
+
+void Model::execute(ModelResult &r, bool simulate)
+{
+    // Hand the job to the worker and sleep until it is done. The semaphores
+    // order the memory accesses, so no extra lock is needed around job_.
+    job_ = r;
+    simulate_ = simulate;
+    xSemaphoreGive(start_);
+    xSemaphoreTake(done_, portMAX_DELAY);
+    r = job_;
 }
 
 ModelResult Model::runInference()
@@ -292,7 +364,7 @@ ModelResult Model::runInference()
     return runOnHeldFrame();
 }
 
-ModelResult Model::runOnHeldFrame()
+ModelResult Model::runOnHeldFrame(bool simulate)
 {
     ModelResult r;
     if (interp_ == nullptr || camera_.frame() == nullptr) {
@@ -312,13 +384,7 @@ ModelResult Model::runOnHeldFrame()
     camera_.releaseFrame();
 
     if (pre_ok) {
-        // Hand the job to the worker and sleep until it is done. The
-        // semaphores order the memory accesses, so no extra lock is needed
-        // around job_.
-        job_ = r;
-        xSemaphoreGive(start_);
-        xSemaphoreTake(done_, portMAX_DELAY);
-        r = job_;
+        execute(r, simulate);
     }
 
     if (!r.ok) {
@@ -329,29 +395,58 @@ ModelResult Model::runOnHeldFrame()
     return r;
 }
 
+ModelResult Model::runOnRgb888(const uint8_t *rgb, size_t w, size_t h)
+{
+    ModelResult r;
+    if (interp_ == nullptr || rgb == nullptr ||
+        w != (size_t)input_->dims->data[2] || h != (size_t)input_->dims->data[1]) {
+        return r;
+    }
+    r.frame = ++frames_;
+
+    // Same normalization as the camera path: each channel to [0, 1].
+    const int64_t t0 = esp_timer_get_time();
+    const size_t n = w * h * 3;
+    if (input_->type == kTfLiteFloat32) {
+        for (size_t i = 0; i < n; i++) {
+            input_->data.f[i] = rgb[i] * (1.0f / 255.0f);
+        }
+    } else {
+        const float inv_scale = 1.0f / input_->params.scale;
+        for (size_t i = 0; i < n; i++) {
+            int q = (int)lrintf(rgb[i] * (1.0f / 255.0f) * inv_scale) + input_->params.zero_point;
+            if (q < -128) q = -128;
+            if (q > 127)  q = 127;
+            input_->data.int8[i] = (int8_t)q;
+        }
+    }
+    r.preprocess_us = esp_timer_get_time() - t0;
+
+    execute(r, false);
+
+    if (!r.ok) {
+        failures_++;
+    }
+    r.model_failures = failures_;
+    return r;
+}
+
 void Model::logResult(const ModelResult &r) const
 {
-    char power_str[96] = "";
-    if (power_ != nullptr && power_->running()) {
-        const PowerSample p = power_->getData();
-        snprintf(power_str, sizeof(power_str), " | Now: %.1f mW %.2f mA | Total: %.1f mJ",
-                 p.power_mw, p.current_ma, p.energy_mj);
-    }
-
     char energy_str[64] = "";
     if (r.energy_valid) {
-        snprintf(energy_str, sizeof(energy_str), " | Inference energy: %.1f mJ (avg %.1f mW)",
-                 r.invoke_energy_mj, r.invoke_avg_power_mw);
+        snprintf(energy_str, sizeof(energy_str), " | %s energy: %.1f mJ (avg %.1f mW)",
+                 r.simulated ? "Idle" : "Inference", r.invoke_energy_mj, r.invoke_avg_power_mw);
     }
 
     LOGI(LOG_NORMAL,
-             "Frame %" PRIu32 " | Cam: %.1f ms | Pre: %.1f ms | Model: %.1f ms%s | "
+             "Frame %" PRIu32 " | Cam: %.1f ms | Pre: %.1f ms | %s: %.1f ms%s | "
              "Act mem: %.1f KB | Cam fails: %" PRIu32 " | Model fails: %" PRIu32
-             " | Out[0..1]: %.2f %.2f%s",
-             r.frame, r.cam_us / 1000.0, r.preprocess_us / 1000.0, r.invoke_us / 1000.0,
+             " | Out[0..1]: %.2f %.2f",
+             r.frame, r.cam_us / 1000.0, r.preprocess_us / 1000.0,
+             r.simulated ? "Simulated model" : "Model", r.invoke_us / 1000.0,
              energy_str, activationBytes_ / 1024.0, r.cam_failures, r.model_failures,
-             r.count > 0 ? r.values[0] : 0.0f, r.count > 1 ? r.values[1] : 0.0f,
-             power_str);
+             r.count > 0 ? r.values[0] : 0.0f, r.count > 1 ? r.values[1] : 0.0f);
 }
 
 // --------------------------------------------------
