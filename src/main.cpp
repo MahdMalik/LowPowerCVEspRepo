@@ -59,7 +59,7 @@ static void frame_task(void *pvParameters)
 {
 #if ENABLE_INFERENCE
     // Starts the inference worker on core 1 and blocks until the model is
-    // loaded. Also prints the peak activation memory report.
+    // loaded. Also prints the model peak RAM report.
     if (!s_model.init(MODEL_TASK_CORE, INFERENCE_TASK_PRIO, INFERENCE_TASK_STACK)) {
         LOGE(LOG_HIGH, "Model setup failed. Inference disabled.");
     }

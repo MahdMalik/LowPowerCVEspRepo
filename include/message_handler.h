@@ -40,7 +40,7 @@ struct WsMessage;
 //                    { t: 105, pwr, nrg }         START_IDLE_END
 //                    { t: 106, pwr, nrg }         FINAL_IDLE_END
 //                    { t: 107, idle, inf_ms, pwr, LATENCY_ENERGY_RESULT (reply to 5,
-//                      nrg, pre_ms, fps }         and one per simulated inference
+//                      nrg, pre_ms, fps, mem_kb } and one per simulated inference
 //                                                 during the idle baselines, idle=true)
 //
 //   pwr     mean power (mW) of the samples taken while the model ran
@@ -48,6 +48,8 @@ struct WsMessage;
 //   inf_ms  model time (the simulated sleep when idle=true)
 //   pre_ms  camera frame -> model input (crop + convert)
 //   fps     rate the camera delivers frames, measured right after inference
+//   mem_kb  peak RAM of the model during inference (activations + persistent
+//           arena + interpreter objects; weights in flash not counted)
 //   START/FINAL_IDLE_END pwr, nrg: mean of the idle=true results before it
 //
 //   dim  side of the square image (the center crop the model sees)

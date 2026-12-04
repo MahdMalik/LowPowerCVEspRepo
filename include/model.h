@@ -47,7 +47,8 @@ extern const unsigned int g_model_len;
 // Ops registered with the resolver; raise if you add more.
 #define MODEL_MAX_OPS 32
 
-// At startup the Model prints its peak activation memory and every tensor
+// At startup the Model prints its peak RAM (activations + persistent arena +
+// interpreter objects), then the peak activation op and every tensor
 // alive at the peak op. 1 = also print live activation bytes after every op
 // (one line per op, so long for big models).
 #define MODEL_PRINT_MEMORY_TIMELINE 0
@@ -146,6 +147,9 @@ public:
     // plus scratch buffers). Persistent = tensor structs, op data, etc.
     size_t activationBytes() const { return activationBytes_; }
     size_t persistentBytes() const { return persistentBytes_; }
+    // Peak RAM of the model during inference: activations + persistent arena
+    // + interpreter/resolver objects. Weights (in flash) are not included.
+    size_t peakModelBytes() const { return peakModelBytes_; }
 
 private:
     static void workerEntry(void *arg);
@@ -166,6 +170,7 @@ private:
     size_t outputCount_ = 0;
     size_t activationBytes_ = 0;
     size_t persistentBytes_ = 0;
+    size_t peakModelBytes_ = 0;
 
     uint32_t frames_ = 0;
     uint32_t failures_ = 0;

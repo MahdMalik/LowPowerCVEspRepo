@@ -170,9 +170,17 @@ bool Model::setupInterpreter()
     const auto *arena_alloc = interp->GetMicroAllocator().GetSimpleMemoryAllocator();
     activationBytes_ = arena_alloc->GetNonPersistentUsedBytes();
     persistentBytes_ = arena_alloc->GetPersistentUsedBytes();
-    LOGI(LOG_NORMAL, "Peak activation memory: %u bytes (%.1f KB) | persistent: %u bytes (%.1f KB)",
-             (unsigned)activationBytes_, activationBytes_ / 1024.0,
-             (unsigned)persistentBytes_, persistentBytes_ / 1024.0);
+    // Peak RAM the model needs while running (weights stay in flash and are
+    // not counted): everything it takes from the arena (persistent data +
+    // the planner's peak activation region, scratch buffers included) plus
+    // the interpreter and op resolver objects on the heap. The arena is
+    // planned ahead, so this is exactly the peak reached during Invoke().
+    peakModelBytes_ = activationBytes_ + persistentBytes_ + sizeof(*interp) + sizeof(*resolver);
+    LOGI(LOG_NORMAL, "Model peak RAM: %u bytes (%.1f KB) = activations %.1f KB + "
+                     "persistent %.1f KB + interpreter/resolver %.1f KB (weights in flash not counted)",
+             (unsigned)peakModelBytes_, peakModelBytes_ / 1024.0,
+             activationBytes_ / 1024.0, persistentBytes_ / 1024.0,
+             (sizeof(*interp) + sizeof(*resolver)) / 1024.0);
     printPeakMemory(model);
 
     TfLiteTensor *input = interp->input(0);
@@ -548,11 +556,11 @@ void Model::logResult(const ModelResult &r) const
 
     LOGI(LOG_NORMAL,
              "Frame %" PRIu32 " | Cam: %.1f ms | Pre: %.1f ms | %s: %.1f ms%s | "
-             "Act mem: %.1f KB | Cam fails: %" PRIu32 " | Model fails: %" PRIu32
+             "Model RAM: %.1f KB | Cam fails: %" PRIu32 " | Model fails: %" PRIu32
              " | Out[0..1]: %.2f %.2f",
              r.frame, r.cam_us / 1000.0, r.preprocess_us / 1000.0,
              r.simulated ? "Simulated model" : "Model", r.invoke_us / 1000.0,
-             energy_str, activationBytes_ / 1024.0, r.cam_failures, r.model_failures,
+             energy_str, peakModelBytes_ / 1024.0, r.cam_failures, r.model_failures,
              r.count > 0 ? r.values[0] : 0.0f, r.count > 1 ? r.values[1] : 0.0f);
 }
 
