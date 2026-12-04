@@ -214,6 +214,31 @@ bool Model::setupInterpreter()
         }
     }
 
+    // int8 input: images go in as `byte ^ 0x80` (byte - 128), no math per
+    // value. That is only exact if the input quantization maps every byte
+    // b in 0..255 (pixel value b/255) to exactly b - 128, i.e. scale 1/255
+    // and zero point -128. Check all 256 values; refuse to run otherwise.
+    if (input->type == kTfLiteInt8) {
+        const float s = input->params.scale;
+        const int zp = input->params.zero_point;
+        int bad = -1;
+        for (int b = 0; b < 256 && bad < 0; b++) {
+            int q = (int)lrintf((b / 255.0f) / s) + zp;
+            if (q < -128) q = -128;
+            if (q > 127)  q = 127;
+            if (q != b - 128) bad = b;
+        }
+        if (bad >= 0) {
+            LOGE(LOG_HIGH, "int8 input quantization is scale %.9g, zero point %d: pixel byte %d "
+                           "would not map to %d. The fast byte -> int8 conversion needs scale "
+                           "1/255 (%.9g) and zero point -128, i.e. the model quantized with an "
+                           "input range of exactly [0, 1]. Re-quantize the model. Inference disabled.",
+                 s, zp, bad, bad - 128, 1.0f / 255.0f);
+            return false;
+        }
+        LOGI(LOG_NORMAL, "int8 input: scale 1/255, zero point -128, pixels convert as byte ^ 0x80");
+    }
+
     LOGI(LOG_NORMAL, "Input type %d, output type %d, %u outputs",
              (int)input->type, (int)output->type, (unsigned)count);
 
@@ -442,7 +467,23 @@ ModelResult Model::runOnRgb888(const uint8_t *rgb, size_t w, size_t h)
     const float k = 1.0f / 255.0f;   // same [0, 1] range as the camera path
 
     const int64_t t0 = esp_timer_get_time();
-    if (w == out_w && h == out_h) {
+    if (w == out_w && h == out_h && input_->type == kTfLiteInt8) {
+        // Checked at setup: byte b -> b - 128 exactly, which is b ^ 0x80.
+        const size_t n = w * h * 3;
+        int8_t *dst = input_->data.int8;
+        size_t i = 0;
+        if ((((uintptr_t)rgb | (uintptr_t)dst) & 3) == 0) {
+            typedef uint32_t __attribute__((may_alias)) word_t;
+            const word_t *s4 = (const word_t *)rgb;
+            word_t *d4 = (word_t *)dst;
+            for (; i + 4 <= n; i += 4) {
+                *d4++ = *s4++ ^ 0x80808080u;   // 4 pixels' channels at once
+            }
+        }
+        for (; i < n; i++) {
+            dst[i] = (int8_t)(rgb[i] ^ 0x80);
+        }
+    } else if (w == out_w && h == out_h) {
         const size_t n = w * h * 3;
         for (size_t i = 0; i < n; i++) {
             put_input(input_, i, rgb[i] * k);
@@ -474,7 +515,14 @@ ModelResult Model::runOnRgb888(const uint8_t *rgb, size_t w, size_t h)
                 for (int c = 0; c < 3; c++) {
                     const float top = row0[x0 * 3 + c] + (row0[x1 * 3 + c] - row0[x0 * 3 + c]) * wx;
                     const float bot = row1[x0 * 3 + c] + (row1[x1 * 3 + c] - row1[x0 * 3 + c]) * wx;
-                    put_input(input_, idx++, (top + (bot - top) * wy) * k);
+                    const float v = top + (bot - top) * wy;   // 0..255
+                    if (input_->type == kTfLiteInt8) {
+                        int b = (int)(v + 0.5f);
+                        if (b > 255) b = 255;
+                        input_->data.int8[idx++] = (int8_t)(b ^ 0x80);
+                    } else {
+                        put_input(input_, idx++, v * k);
+                    }
                 }
             }
         }

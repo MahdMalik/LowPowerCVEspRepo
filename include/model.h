@@ -25,8 +25,8 @@ extern const unsigned int g_model_len;
 // Model settings
 // --------------------------------------------------
 
-#define MODEL_INPUT_W   224
-#define MODEL_INPUT_H   224
+#define MODEL_INPUT_W   96
+#define MODEL_INPUT_H   96
 #define MODEL_INPUT_C   3
 
 // 21 hand landmarks x (x, y)
@@ -55,7 +55,7 @@ extern const unsigned int g_model_len;
 // At startup the Model runs this many inferences on random input and keeps
 // the mean Invoke() time. Idle-baseline runs sleep that long on the inference
 // core instead of running the model ("simulated inference").
-#define MODEL_LATENCY_CALIBRATION_RUNS 2
+#define MODEL_LATENCY_CALIBRATION_RUNS 5
 
 // Result of one inference (real or simulated).
 struct ModelResult {

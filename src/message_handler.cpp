@@ -336,8 +336,7 @@ void MessageHandler::runIdleBaseline(int fd, uint32_t endType, const char *name)
     uint32_t runs = 0, with_power = 0, failures = 0;
     double sum_pwr = 0, sum_nrg = 0;
 
-    while (runs < IDLE_BASELINE_MIN_SAMPLES ||
-           esp_timer_get_time() - start < (int64_t)IDLE_BASELINE_MS * 1000) {
+    while (runs < IDLE_BASELINE_SAMPLES) {
         if (wifi_.clientFd() != fd) {
             LOGW(LOG_NORMAL, "%s idle baseline stopped: the website disconnected", name);
             return;

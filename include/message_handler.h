@@ -85,12 +85,11 @@ static_assert(MODEL_INPUT_W == MODEL_INPUT_H, "the protocol sends square images 
 #define EXP_ACCURACY        0
 #define EXP_LATENCY_ENERGY  1
 
-// Idle baselines: simulated inferences (camera + preprocess + sleep on the
-// inference core + result sent) until this long has passed AND at least
-// this many have run. The website gives up on START/FINAL_IDLE_END after
-// 30 s, so keep MIN_SAMPLES x simulated time well below that.
-#define IDLE_BASELINE_MS           10000
-#define IDLE_BASELINE_MIN_SAMPLES  2
+// Idle baselines: this many simulated inferences (camera + preprocess +
+// sleep on the inference core + result sent), then START/FINAL_IDLE_END.
+// Each takes about as long as a real inference (~2.7 s), so 15 is ~40 s:
+// the website's wait for START/FINAL_IDLE_END must be longer than that.
+#define IDLE_BASELINE_SAMPLES  15
 
 // Waits for requests from the website and answers them. One method per
 // request type; add a case to waitAndHandle() and a handleX() for each new
@@ -121,7 +120,7 @@ private:
     // Capture + preprocess + inference (or the simulated one) + fps, then
     // LATENCY_ENERGY_RESULT. Returns false if nothing was sent.
     bool runLatencySample(int fd, bool idle, ModelResult *out);
-    // Simulated inferences for IDLE_BASELINE_MS, then endType with the means.
+    // IDLE_BASELINE_SAMPLES simulated inferences, then endType with the means.
     void runIdleBaseline(int fd, uint32_t endType, const char *name);
 
     void send(int fd, size_t len, const char *what);

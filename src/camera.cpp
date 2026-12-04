@@ -15,10 +15,14 @@ static const char *TAG = "camera";
 Camera::Camera()
 {
     for (int i = 0; i < 32; i++) {
-        lut5_[i] = (float)((i << 3) | (i >> 2)) / 255.0f;
+        const int v = (i << 3) | (i >> 2);
+        lut5_[i] = v / 255.0f;
+        lut5i8_[i] = (int8_t)(v ^ 0x80);
     }
     for (int i = 0; i < 64; i++) {
-        lut6_[i] = (float)((i << 2) | (i >> 4)) / 255.0f;
+        const int v = (i << 2) | (i >> 4);
+        lut6_[i] = v / 255.0f;
+        lut6i8_[i] = (int8_t)(v ^ 0x80);
     }
 }
 
@@ -134,24 +138,89 @@ static inline void store_input(TfLiteTensor *t, size_t idx, float v)
     }
 }
 
-// The camera frame is 320x240 but the model wants e.g. 224x224. Take the
-// center HxW pixels, convert RGB565 -> RGB in [0,1], and write it in HWC order
-// into the model input. No resizing: the hand needs to fill the middle of the
-// camera view.
+// The camera frame is 320x240. Every model input size sees the same view:
+// the center CAM_CROP_DIM x CAM_CROP_DIM square (capped at the frame size),
+// scaled to the requested W x H by area averaging: each output pixel is the
+// mean of the source pixels its box covers (2-3 x 2-3 pixels for 224 -> 96),
+// which averages sensor noise away and avoids aliasing, like the smooth
+// resize used for the eval images. At 224 with a 224 crop every box is one
+// pixel, so it is an exact 1:1 copy.
 bool Camera::frameUsable(size_t out_w, size_t out_h) const
 {
     if (fb_ == nullptr || fb_->buf == nullptr) {
         return false;
     }
-    if (fb_->format != PIXFORMAT_RGB565 ||
-        fb_->width < out_w || fb_->height < out_h ||
+    if (fb_->format != PIXFORMAT_RGB565 || out_w == 0 || out_h == 0 ||
+        out_w > CAM_MAX_OUT_DIM || out_h > CAM_MAX_OUT_DIM ||
         fb_->len < (size_t)fb_->width * fb_->height * 2) {
-        LOGE(LOG_HIGH, "Unexpected frame: format=%d %ux%u len=%u",
+        LOGE(LOG_HIGH, "Unexpected frame or size: format=%d %ux%u len=%u, wanted %ux%u",
                  (int)fb_->format, (unsigned)fb_->width, (unsigned)fb_->height,
-                 (unsigned)fb_->len);
+                 (unsigned)fb_->len, (unsigned)out_w, (unsigned)out_h);
         return false;
     }
     return true;
+}
+
+// Box edges in frame pixels: output column x covers source columns
+// xs[x] .. xs[x + 1] - 1, output row y covers rows ys[y] .. ys[y + 1] - 1.
+// xs and ys hold out_w + 1 and out_h + 1 entries. Every box is at least one
+// pixel wide (when upscaling, neighbouring boxes repeat a pixel).
+void Camera::cropMap(size_t out_w, size_t out_h, uint16_t *xs, uint16_t *ys) const
+{
+    size_t crop = CAM_CROP_DIM;
+    if (crop > fb_->width)  crop = fb_->width;
+    if (crop > fb_->height) crop = fb_->height;
+    const size_t x0 = (fb_->width  - crop) / 2;
+    const size_t y0 = (fb_->height - crop) / 2;
+    for (size_t x = 0; x <= out_w; x++) {
+        xs[x] = (uint16_t)(x0 + x * crop / out_w);
+    }
+    for (size_t y = 0; y <= out_h; y++) {
+        ys[y] = (uint16_t)(y0 + y * crop / out_h);
+    }
+}
+
+static inline uint16_t rgb565_at(const uint8_t *row, size_t x)
+{
+#if CAM_RGB565_BIG_ENDIAN
+    return ((uint16_t)row[2 * x] << 8) | row[2 * x + 1];
+#else
+    return ((uint16_t)row[2 * x + 1] << 8) | row[2 * x];
+#endif
+}
+
+// One output row as 8-bit RGB (out_w * 3 bytes). 5/6-bit channels are
+// expanded to 8 bits by bit replication (31 -> 255) before averaging.
+void Camera::scaleRow(size_t oy, size_t out_w, const uint16_t *xs, const uint16_t *ys,
+                      uint8_t *dst) const
+{
+    size_t ya = ys[oy], yb = ys[oy + 1];
+    if (yb <= ya) yb = ya + 1;
+    for (size_t ox = 0; ox < out_w; ox++) {
+        size_t xa = xs[ox], xb = xs[ox + 1];
+        if (xb <= xa) xb = xa + 1;
+        uint32_t sr = 0, sg = 0, sb = 0;
+        for (size_t y = ya; y < yb; y++) {
+            const uint8_t *row = fb_->buf + y * fb_->width * 2;
+            for (size_t x = xa; x < xb; x++) {
+                const uint16_t p = rgb565_at(row, x);
+                const uint32_t r5 = (p >> 11) & 0x1F, g6 = (p >> 5) & 0x3F, b5 = p & 0x1F;
+                sr += (r5 << 3) | (r5 >> 2);
+                sg += (g6 << 2) | (g6 >> 4);
+                sb += (b5 << 3) | (b5 >> 2);
+            }
+        }
+        const uint32_t n = (uint32_t)((yb - ya) * (xb - xa));
+        uint8_t r = (uint8_t)((sr + n / 2) / n);
+        const uint8_t g = (uint8_t)((sg + n / 2) / n);
+        uint8_t b = (uint8_t)((sb + n / 2) / n);
+#if CAM_SWAP_RED_BLUE
+        const uint8_t tmp = r; r = b; b = tmp;
+#endif
+        *dst++ = r;
+        *dst++ = g;
+        *dst++ = b;
+    }
 }
 
 bool Camera::preprocess(TfLiteTensor *input) const
@@ -167,39 +236,26 @@ bool Camera::preprocess(TfLiteTensor *input) const
     if (!frameUsable(out_w, out_h)) {
         return false;
     }
+    uint16_t xs[CAM_MAX_OUT_DIM + 1], ys[CAM_MAX_OUT_DIM + 1];
+    cropMap(out_w, out_h, xs, ys);
 
-    const size_t x0 = (fb_->width  - out_w) / 2;
-    const size_t y0 = (fb_->height - out_h) / 2;
-
+    uint8_t line[CAM_MAX_OUT_DIM * 3];
     size_t out = 0;
-
     for (size_t y = 0; y < out_h; y++) {
-        const uint8_t *row = fb_->buf + ((y0 + y) * fb_->width + x0) * 2;
-
-        for (size_t x = 0; x < out_w; x++) {
-            const uint8_t b0 = row[2 * x];
-            const uint8_t b1 = row[2 * x + 1];
-
-#if CAM_RGB565_BIG_ENDIAN
-            const uint16_t p = ((uint16_t)b0 << 8) | b1;
-#else
-            const uint16_t p = ((uint16_t)b1 << 8) | b0;
-#endif
-
-            float r = lut5_[(p >> 11) & 0x1F];
-            const float g = lut6_[(p >> 5) & 0x3F];
-            float b = lut5_[p & 0x1F];
-
-#if CAM_SWAP_RED_BLUE
-            const float tmp = r; r = b; b = tmp;
-#endif
-
-            store_input(input, out++, r);
-            store_input(input, out++, g);
-            store_input(input, out++, b);
+        scaleRow(y, out_w, xs, ys, line);
+        if (input->type == kTfLiteInt8) {
+            // Model checks at setup that byte b maps to exactly b - 128 (b ^ 0x80).
+            int8_t *dst = input->data.int8 + out;
+            for (size_t i = 0; i < out_w * 3; i++) {
+                dst[i] = (int8_t)(line[i] ^ 0x80);
+            }
+            out += out_w * 3;
+        } else {
+            for (size_t i = 0; i < out_w * 3; i++) {
+                store_input(input, out++, line[i] / 255.0f);
+            }
         }
     }
-
     return true;
 }
 
@@ -208,32 +264,11 @@ bool Camera::copyCropRgb888(uint8_t *dst, size_t out_w, size_t out_h) const
     if (dst == nullptr || !frameUsable(out_w, out_h)) {
         return false;
     }
-
-    const size_t x0 = (fb_->width  - out_w) / 2;
-    const size_t y0 = (fb_->height - out_h) / 2;
+    uint16_t xs[CAM_MAX_OUT_DIM + 1], ys[CAM_MAX_OUT_DIM + 1];
+    cropMap(out_w, out_h, xs, ys);
 
     for (size_t y = 0; y < out_h; y++) {
-        const uint8_t *row = fb_->buf + ((y0 + y) * fb_->width + x0) * 2;
-
-        for (size_t x = 0; x < out_w; x++) {
-#if CAM_RGB565_BIG_ENDIAN
-            const uint16_t p = ((uint16_t)row[2 * x] << 8) | row[2 * x + 1];
-#else
-            const uint16_t p = ((uint16_t)row[2 * x + 1] << 8) | row[2 * x];
-#endif
-            // Expand 5/6-bit channels to 8 bits by bit replication, same as
-            // the model input (so 31 -> 255, not 248).
-            const uint8_t r5 = (p >> 11) & 0x1F, g6 = (p >> 5) & 0x3F, b5 = p & 0x1F;
-            uint8_t r = (r5 << 3) | (r5 >> 2);
-            const uint8_t g = (g6 << 2) | (g6 >> 4);
-            uint8_t b = (b5 << 3) | (b5 >> 2);
-#if CAM_SWAP_RED_BLUE
-            const uint8_t tmp = r; r = b; b = tmp;
-#endif
-            *dst++ = r;
-            *dst++ = g;
-            *dst++ = b;
-        }
+        scaleRow(y, out_w, xs, ys, dst + y * out_w * 3);
     }
     return true;
 }
