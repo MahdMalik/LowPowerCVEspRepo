@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include <stddef.h>
 #include <stdint.h>
@@ -151,6 +151,22 @@ public:
     // + interpreter/resolver objects. Weights (in flash) are not included.
     size_t peakModelBytes() const { return peakModelBytes_; }
 
+    // Tensor-level peak from the graph (tensor lifetimes, not the arena
+    // planner): the op where the most intermediate tensors are alive at once,
+    // their total size, and the biggest of them.
+    static constexpr int kMaxPeakTensors = 6;
+    struct PeakTensor {
+        char name[40];
+        char shape[48];
+        uint32_t bytes;
+    };
+    size_t peakTensorBytes() const { return peakTensorBytes_; }
+    int peakOp() const { return peakOp_; }
+    int numOps() const { return numOps_; }
+    const char *peakOpName() const { return peakOpName_; }
+    int peakTensorCount() const { return peakTensorCount_; }
+    const PeakTensor &peakTensor(int i) const { return peakTensors_[i]; }
+
 private:
     static void workerEntry(void *arg);
     void workerLoop();
@@ -158,7 +174,7 @@ private:
     void calibrateLatency();
     void execute(ModelResult &r, bool simulate);   // hand to the worker, wait
     void sleepUs(int64_t us) const;
-    void printPeakMemory(const tflite::Model *model) const;
+    void printPeakMemory(const tflite::Model *model);   // also fills the peak* members
     float readOutput(int i) const;
 
     Camera &camera_;
@@ -171,6 +187,12 @@ private:
     size_t activationBytes_ = 0;
     size_t persistentBytes_ = 0;
     size_t peakModelBytes_ = 0;
+    size_t peakTensorBytes_ = 0;
+    int peakOp_ = -1;
+    int numOps_ = 0;
+    char peakOpName_[24] = "";
+    int peakTensorCount_ = 0;
+    PeakTensor peakTensors_[kMaxPeakTensors] = {};
 
     uint32_t frames_ = 0;
     uint32_t failures_ = 0;

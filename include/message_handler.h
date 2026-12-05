@@ -40,8 +40,10 @@ struct WsMessage;
 //                    { t: 105, pwr, nrg }         START_IDLE_END
 //                    { t: 106, pwr, nrg }         FINAL_IDLE_END
 //                    { t: 107, idle, inf_ms, pwr, LATENCY_ENERGY_RESULT (reply to 5,
-//                      nrg, pre_ms, fps, mem_kb } and one per simulated inference
-//                                                 during the idle baselines, idle=true)
+//                      nrg, pre_ms, fps, mem_kb,    and one per simulated inference
+//                      act_kb, pers_kb, peak_kb,  during the idle baselines, idle=true)
+//                      peak_op, peak_op_name,
+//                      peak_tensors }
 //
 //   pwr     mean power (mW) of the samples taken while the model ran
 //   nrg     energy (mJ) over that window, trapezoidal integration
@@ -50,6 +52,13 @@ struct WsMessage;
 //   fps     rate the camera delivers frames, measured right after inference
 //   mem_kb  peak RAM of the model during inference (activations + persistent
 //           arena + interpreter objects; weights in flash not counted)
+//   act_kb  non-persistent arena (planned activations + scratch)
+//   pers_kb persistent arena (tensor structs, op data)
+//   peak_kb tensor-level peak: total size of the intermediate tensors alive
+//           at once at the worst op (from tensor lifetimes, no scratch)
+//   peak_op index of that op; peak_op_name its builtin name
+//   peak_tensors  up to 6 of the tensors alive there, biggest first:
+//           [[name, bytes, "[1,48,48,16]"], ...]
 //   START/FINAL_IDLE_END pwr, nrg: mean of the idle=true results before it
 //
 //   dim  side of the square image (the center crop the model sees)

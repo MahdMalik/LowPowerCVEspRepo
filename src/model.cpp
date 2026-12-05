@@ -613,7 +613,7 @@ static const char *op_name(const tflite::Model *model, const tflite::Operator *o
 // This is the tensor-level view. The activation number printed before it
 // comes from the memory planner and can be somewhat larger: it also holds
 // scratch buffers and any gaps from how the planner packs tensors.
-void Model::printPeakMemory(const tflite::Model *model) const
+void Model::printPeakMemory(const tflite::Model *model)
 {
     if (model->subgraphs() == nullptr || model->subgraphs()->size() == 0) {
         return;
@@ -731,6 +731,12 @@ void Model::printPeakMemory(const tflite::Model *model) const
              (unsigned)peak_bytes, peak_bytes / 1024.0, peak_op, nops,
              op_name(model, ops->Get(peak_op)), nlive);
 
+    peakTensorBytes_ = peak_bytes;
+    peakOp_ = peak_op;
+    numOps_ = nops;
+    snprintf(peakOpName_, sizeof(peakOpName_), "%s", op_name(model, ops->Get(peak_op)));
+    peakTensorCount_ = 0;
+
     for (int k = 0; k < nlive; k++) {
         const int idx = live[k];
         const tflite::Tensor *t = tensors->Get(idx);
@@ -744,6 +750,13 @@ void Model::printPeakMemory(const tflite::Model *model) const
             }
         }
         snprintf(shape + pos, sizeof(shape) - pos, "]");
+
+        if (peakTensorCount_ < kMaxPeakTensors) {
+            PeakTensor &pt = peakTensors_[peakTensorCount_++];
+            snprintf(pt.name, sizeof(pt.name), "%s", t->name() ? t->name()->c_str() : "");
+            snprintf(pt.shape, sizeof(pt.shape), "%s", shape);
+            pt.bytes = (uint32_t)bytes[idx];
+        }
 
         LOGI(LOG_NORMAL, "  %9u B %5.1f%%  %-20s %-8s ops %d-%d  #%d %s",
                  (unsigned)bytes[idx], peak_bytes ? 100.0 * bytes[idx] / peak_bytes : 0.0,

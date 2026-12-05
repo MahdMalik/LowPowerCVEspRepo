@@ -311,7 +311,7 @@ bool MessageHandler::runLatencySample(int fd, bool idle, ModelResult *out)
     model_.logResult(r);
 
     MsgPackWriter w(tx_, MSG_TX_BUFFER_BYTES);
-    w.map(8);
+    w.map(14);
     w.str("t");      w.uint(MSG_LATENCY_ENERGY_RESULT);
     w.str("idle");   w.boolean(idle);
     w.str("inf_ms"); w.f32(r.invoke_us / 1000.0f);
@@ -320,6 +320,20 @@ bool MessageHandler::runLatencySample(int fd, bool idle, ModelResult *out)
     w.str("pre_ms"); w.f32(r.preprocess_us / 1000.0f);
     w.str("fps");    w.f32(fps);
     w.str("mem_kb"); w.f32(model_.peakModelBytes() / 1024.0f);
+    w.str("act_kb"); w.f32(model_.activationBytes() / 1024.0f);
+    w.str("pers_kb"); w.f32(model_.persistentBytes() / 1024.0f);
+    w.str("peak_kb"); w.f32(model_.peakTensorBytes() / 1024.0f);
+    w.str("peak_op"); w.uint(model_.peakOp() < 0 ? 0 : (uint32_t)model_.peakOp());
+    w.str("peak_op_name"); w.str(model_.peakOpName());
+    w.str("peak_tensors");
+    w.array(model_.peakTensorCount());
+    for (int i = 0; i < model_.peakTensorCount(); i++) {
+        const Model::PeakTensor &pt = model_.peakTensor(i);
+        w.array(3);
+        w.str(pt.name);
+        w.uint(pt.bytes);
+        w.str(pt.shape);
+    }
     if (!r.energy_valid) {
         LOGW(LOG_NORMAL, "No power samples in this window (power monitor off?); pwr/nrg sent as 0");
     }
