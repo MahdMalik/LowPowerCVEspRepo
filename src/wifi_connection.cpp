@@ -63,13 +63,140 @@ esp_err_t WifiConnection::init(int core)
         return err;
     }
 
-    err = startAccessPoint();
+    staNetif_ = esp_netif_create_default_wifi_sta();
+    if (staNetif_ == nullptr) {
+        LOGE(LOG_HIGH, "Could not create station netif");
+        return ESP_FAIL;
+    }
+
+    wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
+    err = esp_wifi_init(&init_cfg);
     if (err != ESP_OK) {
+        LOGE(LOG_HIGH, "esp_wifi_init failed: %s", esp_err_to_name(err));
         return err;
+    }
+    // Network settings come from wifi_secrets.h every boot, not from NVS.
+    esp_wifi_set_storage(WIFI_STORAGE_RAM);
+
+    staEvents_ = xEventGroupCreateStatic(&staEventsBuf_);
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_event_handler_register(
+        WIFI_EVENT, ESP_EVENT_ANY_ID, &WifiConnection::onWifiEvent, this));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_event_handler_register(
+        IP_EVENT, IP_EVENT_STA_GOT_IP, &WifiConnection::onIpEvent, this));
+
+    err = startStation();
+    if (err != ESP_OK) {
+        err = startAccessPoint();
+        if (err != ESP_OK) {
+            return err;
+        }
     }
 
     return startServer(core);
 }
+
+// --------------------------------------------------
+// Station mode: join an existing network
+// --------------------------------------------------
+
+static const EventBits_t STA_GOT_IP = BIT0;
+static const EventBits_t STA_FAILED = BIT1;
+
+esp_err_t WifiConnection::startStation()
+{
+    const char *ssids[] = {WIFI_STA_SSID_1, WIFI_STA_SSID_2};
+    const char *passwords[] = {WIFI_STA_PASSWORD_1, WIFI_STA_PASSWORD_2};
+
+    bool any = false;
+    for (int i = 0; i < 2; i++) {
+        any = any || ssids[i][0] != '\0';
+    }
+    if (!any) {
+        LOGI(LOG_NORMAL, "No networks configured in wifi_secrets.h; starting SoftAP");
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    esp_err_t err = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (err == ESP_OK) err = esp_wifi_start();
+    if (err != ESP_OK) {
+        LOGE(LOG_HIGH, "Starting station mode failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    esp_wifi_set_ps(WIFI_STA_POWER_SAVE ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE);
+
+    for (int i = 0; i < 2; i++) {
+        if (ssids[i][0] == '\0') {
+            continue;
+        }
+        if (tryNetwork(ssids[i], passwords[i])) {
+            staUp_ = true;   // from now on, reconnect to this network if it drops
+            esp_netif_ip_info_t ip = {};
+            esp_netif_get_ip_info(staNetif_, &ip);
+            LOGI(LOG_NORMAL, "Joined Wi-Fi \"%s\" as " IPSTR, ssids[i], IP2STR(&ip.ip));
+            LOGI(LOG_NORMAL, "Website URL: ws://" IPSTR ":%d%s (set NEXT_PUBLIC_ESP_WS_URL)",
+                 IP2STR(&ip.ip), WS_SERVER_PORT, WS_URI);
+            return ESP_OK;
+        }
+    }
+
+    LOGW(LOG_HIGH, "Could not join any configured network; starting SoftAP \"%s\"", WIFI_AP_SSID);
+    esp_wifi_stop();
+    return ESP_FAIL;
+}
+
+bool WifiConnection::tryNetwork(const char *ssid, const char *password)
+{
+    wifi_config_t cfg = {};
+    strncpy((char *)cfg.sta.ssid, ssid, sizeof(cfg.sta.ssid));
+    strncpy((char *)cfg.sta.password, password, sizeof(cfg.sta.password));
+    // Accept whatever security the network uses (including older WPA).
+    cfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
+    cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    if (err != ESP_OK) {
+        LOGE(LOG_HIGH, "Wi-Fi \"%s\": bad config: %s", ssid, esp_err_to_name(err));
+        return false;
+    }
+
+    for (int attempt = 1; attempt <= WIFI_STA_ATTEMPTS; attempt++) {
+        LOGI(LOG_NORMAL, "Joining Wi-Fi \"%s\" (attempt %d of %d)...", ssid, attempt, WIFI_STA_ATTEMPTS);
+        xEventGroupClearBits(staEvents_, STA_GOT_IP | STA_FAILED);
+        staJoining_ = true;
+        esp_wifi_connect();
+        const EventBits_t bits = xEventGroupWaitBits(staEvents_, STA_GOT_IP | STA_FAILED,
+                                                     pdTRUE, pdFALSE,
+                                                     pdMS_TO_TICKS(WIFI_STA_TIMEOUT_MS));
+        staJoining_ = false;
+        if (bits & STA_GOT_IP) {
+            return true;
+        }
+        if (!(bits & STA_FAILED)) {
+            LOGW(LOG_NORMAL, "Wi-Fi \"%s\": no answer within %d ms", ssid, WIFI_STA_TIMEOUT_MS);
+        }
+        esp_wifi_disconnect();
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+    return false;
+}
+
+void WifiConnection::onIpEvent(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    auto *self = static_cast<WifiConnection *>(arg);
+    if (id == IP_EVENT_STA_GOT_IP) {
+        if (self->staJoining_) {
+            xEventGroupSetBits(self->staEvents_, STA_GOT_IP);
+        } else {
+            auto *e = (ip_event_got_ip_t *)data;
+            LOGI(LOG_NORMAL, "Wi-Fi reconnected as " IPSTR, IP2STR(&e->ip_info.ip));
+        }
+    }
+}
+
+// --------------------------------------------------
+// SoftAP mode: host our own network (fallback)
+// --------------------------------------------------
 
 esp_err_t WifiConnection::startAccessPoint()
 {
@@ -78,16 +205,7 @@ esp_err_t WifiConnection::startAccessPoint()
         LOGE(LOG_HIGH, "Could not create SoftAP netif");
         return ESP_FAIL;
     }
-
-    wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
-    esp_err_t err = esp_wifi_init(&init_cfg);
-    if (err != ESP_OK) {
-        LOGE(LOG_HIGH, "esp_wifi_init failed: %s", esp_err_to_name(err));
-        return err;
-    }
-
-    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_event_handler_register(
-        WIFI_EVENT, ESP_EVENT_ANY_ID, &WifiConnection::onWifiEvent, this));
+    esp_err_t err;
 
     wifi_config_t ap_cfg = {};
     strncpy((char *)ap_cfg.ap.ssid, WIFI_AP_SSID, sizeof(ap_cfg.ap.ssid));
@@ -197,7 +315,21 @@ bool WifiConnection::connected() const
 
 void WifiConnection::onWifiEvent(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
-    if (id == WIFI_EVENT_AP_STACONNECTED) {
+    auto *self = static_cast<WifiConnection *>(arg);
+    if (id == WIFI_EVENT_STA_DISCONNECTED) {
+        auto *e = (wifi_event_sta_disconnected_t *)data;
+        if (self->staJoining_) {
+            LOGW(LOG_NORMAL, "Wi-Fi \"%.*s\": could not join (reason %d%s)",
+                 e->ssid_len, (const char *)e->ssid, e->reason,
+                 e->reason == WIFI_REASON_NO_AP_FOUND ? ", network not found" :
+                 (e->reason == WIFI_REASON_AUTH_FAIL || e->reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
+                  e->reason == WIFI_REASON_HANDSHAKE_TIMEOUT) ? ", wrong password?" : "");
+            xEventGroupSetBits(self->staEvents_, STA_FAILED);
+        } else if (self->staUp_) {
+            LOGW(LOG_HIGH, "Wi-Fi dropped (reason %d), reconnecting", e->reason);
+            esp_wifi_connect();
+        }
+    } else if (id == WIFI_EVENT_AP_STACONNECTED) {
         auto *e = (wifi_event_ap_staconnected_t *)data;
         LOGI(LOG_NORMAL, "Device joined Wi-Fi: " MACSTR " (aid %d)", MAC2STR(e->mac), e->aid);
     } else if (id == WIFI_EVENT_AP_STADISCONNECTED) {

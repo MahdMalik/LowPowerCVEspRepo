@@ -4,19 +4,58 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/event_groups.h"
 #include "freertos/semphr.h"
 #include "esp_err.h"
 #include "esp_event.h"
 #include "esp_http_server.h"
+#include "esp_netif.h"
 
 // --------------------------------------------------
 // Wi-Fi / WebSocket settings
 // --------------------------------------------------
 
-// The ESP32 hosts its own network (SoftAP). Join it from the laptop, then the
-// website connects to ws://192.168.4.1:WS_SERVER_PORT/WS_URI. The website
-// defaults to ws://192.168.4.1/ws (port 80); override it with
-// NEXT_PUBLIC_ESP_WS_URL in the website's .env.local if you change these.
+// At boot the ESP32 first tries to JOIN existing networks (station mode), in
+// order: WIFI_STA_SSID_1, then WIFI_STA_SSID_2. If neither works it HOSTS its
+// own network (SoftAP) instead, as before.
+//
+//  - Joined a network: the router gives the ESP an IP; the boot log prints
+//    "Website URL: ws://<ip>:80/ws". Point the website at it with
+//    NEXT_PUBLIC_ESP_WS_URL in the website's .env.local (the laptop must be
+//    on the same network).
+//  - SoftAP: join "LowPowerCV" from the laptop; the website's default
+//    ws://192.168.4.1/ws works.
+//
+// Network names and passwords come from the website's .env.local
+// (WIFI_SSID_1 / WIFI_PASSWORD_1 / WIFI_SSID_2 / WIFI_PASSWORD_2), read at
+// build time by src/CMakeLists.txt. If that file has none, they come from
+// include/wifi_secrets.h instead. Both files are gitignored, so passwords
+// never get committed. Leave an SSID "" to skip that network.
+#if !defined(WIFI_FROM_ENV) && __has_include("wifi_secrets.h")
+#include "wifi_secrets.h"
+#endif
+#ifndef WIFI_STA_SSID_1
+#define WIFI_STA_SSID_1     ""
+#endif
+#ifndef WIFI_STA_PASSWORD_1
+#define WIFI_STA_PASSWORD_1 ""
+#endif
+#ifndef WIFI_STA_SSID_2
+#define WIFI_STA_SSID_2     ""
+#endif
+#ifndef WIFI_STA_PASSWORD_2
+#define WIFI_STA_PASSWORD_2 ""
+#endif
+// How long one join attempt may take (scan + auth + DHCP), and how many
+// attempts each network gets before moving on.
+#define WIFI_STA_TIMEOUT_MS   2000
+#define WIFI_STA_ATTEMPTS     2
+// Station-mode power save. 0 = radio always on, like SoftAP mode, so power
+// measurements and WebSocket latency don't depend on which mode is in use.
+// 1 = modem sleep (lower idle power, adds latency to every message).
+#define WIFI_STA_POWER_SAVE   0
+
+// SoftAP fallback settings.
 #define WIFI_AP_SSID        "LowPowerCV"
 #define WIFI_AP_PASSWORD    "lowpowercv"   // 8+ chars for WPA2, or "" for an open network
 #define WIFI_AP_CHANNEL     1
@@ -98,6 +137,16 @@ private:
     static int sendAll(httpd_handle_t hd, int sockfd, const char *buf, size_t len, int flags);
 
     esp_err_t startAccessPoint();
+    // Tries each configured network in turn. ESP_OK once one gives us an IP.
+    esp_err_t startStation();
+    bool tryNetwork(const char *ssid, const char *password);
+    static void onIpEvent(void *arg, esp_event_base_t base, int32_t id, void *data);
+
+    esp_netif_t *staNetif_ = nullptr;
+    EventGroupHandle_t staEvents_ = nullptr;   // STA_GOT_IP / STA_FAILED bits
+    StaticEventGroup_t staEventsBuf_;
+    volatile bool staJoining_ = false;          // a join attempt is in progress
+    volatile bool staUp_ = false;               // joined; reconnect if dropped
     esp_err_t startServer(int core);
 
     bool isClient(int fd) const;

@@ -25,8 +25,8 @@ extern const unsigned int g_model_len;
 // Model settings
 // --------------------------------------------------
 
-#define MODEL_INPUT_W   96
-#define MODEL_INPUT_H   96
+#define MODEL_INPUT_W   224
+#define MODEL_INPUT_H   224
 #define MODEL_INPUT_C   3
 
 // 21 hand landmarks x (x, y)
