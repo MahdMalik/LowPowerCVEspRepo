@@ -149,8 +149,10 @@ bool WifiConnection::tryNetwork(const char *ssid, const char *password)
     wifi_config_t cfg = {};
     strncpy((char *)cfg.sta.ssid, ssid, sizeof(cfg.sta.ssid));
     strncpy((char *)cfg.sta.password, password, sizeof(cfg.sta.password));
-    // Accept whatever security the network uses (including older WPA).
-    cfg.sta.threshold.authmode = WIFI_AUTH_OPEN;
+    // Accept whatever security the network uses, including old WPA(1).
+    // (With a password and threshold OPEN the driver silently raises the
+    // threshold to WPA2, which would skip a WPA1-only "legacy" network.)
+    cfg.sta.threshold.authmode = password[0] != '\0' ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
     cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
     cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
 

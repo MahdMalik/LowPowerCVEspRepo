@@ -31,6 +31,7 @@
 // build time by src/CMakeLists.txt. If that file has none, they come from
 // include/wifi_secrets.h instead. Both files are gitignored, so passwords
 // never get committed. Leave an SSID "" to skip that network.
+
 #if !defined(WIFI_FROM_ENV) && __has_include("wifi_secrets.h")
 #include "wifi_secrets.h"
 #endif
@@ -48,7 +49,9 @@
 #endif
 // How long one join attempt may take (scan + auth + DHCP), and how many
 // attempts each network gets before moving on.
-#define WIFI_STA_TIMEOUT_MS   2000
+// Keep this >= ~8 s: scanning all 13 channels alone takes ~2-3 s, then
+// authentication, the WPA handshake and DHCP add a few more.
+#define WIFI_STA_TIMEOUT_MS   10000
 #define WIFI_STA_ATTEMPTS     2
 // Station-mode power save. 0 = radio always on, like SoftAP mode, so power
 // measurements and WebSocket latency don't depend on which mode is in use.
