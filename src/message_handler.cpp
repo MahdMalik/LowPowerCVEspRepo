@@ -311,7 +311,7 @@ bool MessageHandler::runLatencySample(int fd, bool idle, ModelResult *out)
     model_.logResult(r);
 
     MsgPackWriter w(tx_, MSG_TX_BUFFER_BYTES);
-    w.map(14);
+    w.map(15);
     w.str("t");      w.uint(MSG_LATENCY_ENERGY_RESULT);
     w.str("idle");   w.boolean(idle);
     w.str("inf_ms"); w.f32(r.invoke_us / 1000.0f);
@@ -322,6 +322,7 @@ bool MessageHandler::runLatencySample(int fd, bool idle, ModelResult *out)
     w.str("mem_kb"); w.f32(model_.peakModelBytes() / 1024.0f);
     w.str("act_kb"); w.f32(model_.activationBytes() / 1024.0f);
     w.str("pers_kb"); w.f32(model_.persistentBytes() / 1024.0f);
+    w.str("arena");  w.str(model_.arenaInSram() ? "sram" : "psram");
     w.str("peak_kb"); w.f32(model_.peakTensorBytes() / 1024.0f);
     w.str("peak_op"); w.uint(model_.peakOp() < 0 ? 0 : (uint32_t)model_.peakOp());
     w.str("peak_op_name"); w.str(model_.peakOpName());

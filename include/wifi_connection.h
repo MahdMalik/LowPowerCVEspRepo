@@ -26,11 +26,11 @@
 //  - SoftAP: join "LowPowerCV" from the laptop; the website's default
 //    ws://192.168.4.1/ws works.
 //
-// Network names and passwords come from the website's .env.local
-// (WIFI_SSID_1 / WIFI_PASSWORD_1 / WIFI_SSID_2 / WIFI_PASSWORD_2), read at
-// build time by src/CMakeLists.txt. If that file has none, they come from
-// include/wifi_secrets.h instead. Both files are gitignored, so passwords
-// never get committed. Leave an SSID "" to skip that network.
+// Network names and passwords come from include/wifi_secrets.h. If that file
+// does not exist, src/CMakeLists.txt reads them at build time from the
+// website's .env.local (WIFI_SSID_1 / WIFI_PASSWORD_1 / WIFI_SSID_2 /
+// WIFI_PASSWORD_2) and defines WIFI_FROM_ENV. Both files are gitignored, so
+// passwords never get committed. Leave an SSID "" to skip that network.
 
 #if !defined(WIFI_FROM_ENV) && __has_include("wifi_secrets.h")
 #include "wifi_secrets.h"

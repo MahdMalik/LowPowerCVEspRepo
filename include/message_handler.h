@@ -41,7 +41,7 @@ struct WsMessage;
 //                    { t: 106, pwr, nrg }         FINAL_IDLE_END
 //                    { t: 107, idle, inf_ms, pwr, LATENCY_ENERGY_RESULT (reply to 5,
 //                      nrg, pre_ms, fps, mem_kb,    and one per simulated inference
-//                      act_kb, pers_kb, peak_kb,  during the idle baselines, idle=true)
+//                      act_kb, pers_kb, arena, peak_kb,  during the idle baselines, idle=true)
 //                      peak_op, peak_op_name,
 //                      peak_tensors }
 //
@@ -54,6 +54,7 @@ struct WsMessage;
 //           arena + interpreter objects; weights in flash not counted)
 //   act_kb  non-persistent arena (planned activations + scratch)
 //   pers_kb persistent arena (tensor structs, op data)
+//   arena   where the tensor arena lives: "sram" or "psram" (INFERENCE_IN_SRAM)
 //   peak_kb tensor-level peak: total size of the intermediate tensors alive
 //           at once at the worst op (from tensor lifetimes, no scratch)
 //   peak_op index of that op; peak_op_name its builtin name

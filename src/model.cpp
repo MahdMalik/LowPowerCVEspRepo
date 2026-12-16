@@ -1,4 +1,10 @@
 #include "model.h"
+#include "env.h"
+#include "sdkconfig.h"
+
+#if INFERENCE_IN_SRAM && !defined(CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP)
+#warning "INFERENCE_IN_SRAM is on but Wi-Fi/LWIP buffers stay in SRAM: enable CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP in menuconfig"
+#endif
 
 #include <inttypes.h>
 #include <limits.h>
@@ -76,6 +82,24 @@ bool Model::init(int core, int priority, uint32_t stack_bytes)
     // needs a lot), then gives done_ once.
     xSemaphoreTake(done_, portMAX_DELAY);
     return interp_ != nullptr;
+}
+
+void Model::reserveSram(size_t bytes)
+{
+    const size_t before = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    // Plain malloc (not aligned_alloc) so it can be shrunk with realloc later;
+    // TFLM aligns its buffers inside the arena itself.
+    sramReserve_ = (uint8_t *)heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    sramReserveBytes_ = sramReserve_ != nullptr ? bytes : 0;
+
+    if (sramReserve_ != nullptr) {
+        LOGI(LOG_NORMAL, "reserveSram: %u bytes of internal SRAM held for the activations "
+                         "(%u bytes of internal RAM left)",
+                 (unsigned)bytes, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+    } else {
+        LOGW(LOG_NORMAL, "reserveSram: could not reserve %u bytes (largest internal block %u)",
+                 (unsigned)bytes, (unsigned)before);
+    }
 }
 
 bool Model::setupInterpreter()
@@ -181,10 +205,82 @@ bool Model::setupInterpreter()
              (unsigned)peakModelBytes_, peakModelBytes_ / 1024.0,
              activationBytes_ / 1024.0, persistentBytes_ / 1024.0,
              (sizeof(*interp) + sizeof(*resolver)) / 1024.0);
+
+    // From here on only the plain interpreter interface is needed.
+    tflite::MicroInterpreter *active = interp;
+
+#if INFERENCE_IN_SRAM
+    // The PSRAM arena above was the planning run. Now that the activation
+    // size is known, rebuild the interpreter with a split arena: activations
+    // (everything read and written during Invoke) in the internal SRAM block
+    // reserved at boot, persistent data (tensor structs, op data) in PSRAM.
+    // The planning interpreter is only dropped once the new one has
+    // allocated, so any failure keeps the all-PSRAM arena.
+    {
+        const size_t np_need = (activationBytes_ + 2048 + 15) & ~(size_t)15;
+        const size_t p_need = (persistentBytes_ + 16 * 1024 + 15) & ~(size_t)15;
+        const char *why = nullptr;
+        uint8_t *sram = sramReserve_;
+        uint8_t *pers = nullptr;
+        tflite::MicroInterpreter *split = nullptr;
+        sramReserve_ = nullptr;
+
+        if (sram == nullptr) {
+            why = "no SRAM block was reserved at boot (see the reserveSram log line)";
+        } else if (np_need > sramReserveBytes_) {
+            why = "activations are larger than the reserved block (raise INFERENCE_SRAM_RESERVE)";
+        } else {
+            // Give back the unused tail of the reservation (shrinks in place).
+            uint8_t *shrunk = (uint8_t *)heap_caps_realloc(sram, np_need,
+                                                           MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+            if (shrunk != nullptr) {
+                sram = shrunk;
+            }
+            if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < INFERENCE_SRAM_HEADROOM) {
+                why = "would leave less than INFERENCE_SRAM_HEADROOM of internal RAM free";
+            } else {
+                pers = (uint8_t *)heap_caps_aligned_alloc(16, p_need, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                tflite::MicroAllocator *alloc = pers == nullptr ? nullptr
+                    : tflite::MicroAllocator::Create(pers, p_need, sram, np_need);
+                split = alloc == nullptr ? nullptr
+                    : new (std::nothrow) tflite::MicroInterpreter(model, *resolver, alloc);
+                if (split == nullptr || split->AllocateTensors() != kTfLiteOk) {
+                    why = "AllocateTensors() on the split arena failed";
+                }
+            }
+        }
+
+        if (why == nullptr) {
+            delete interp;
+            heap_caps_free(arena);
+            active = split;
+            arenaInSram_ = true;
+            LOGI(LOG_NORMAL, "Activations moved to internal SRAM: %u bytes; persistent arena %u bytes "
+                             "in PSRAM; %u bytes of internal RAM left (largest block %u)",
+                     (unsigned)np_need, (unsigned)p_need,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        } else {
+            delete split;
+            if (pers != nullptr) {
+                heap_caps_free(pers);
+            }
+            if (sram != nullptr) {
+                heap_caps_free(sram);
+            }
+            LOGW(LOG_NORMAL, "Activations stay in PSRAM: need %u bytes, %s "
+                             "(reserved %u, internal free %u, headroom %u)",
+                     (unsigned)np_need, why, (unsigned)sramReserveBytes_,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                     (unsigned)INFERENCE_SRAM_HEADROOM);
+        }
+    }
+#endif
+
     printPeakMemory(model);
 
-    TfLiteTensor *input = interp->input(0);
-    TfLiteTensor *output = interp->output(0);
+    TfLiteTensor *input = active->input(0);
+    TfLiteTensor *output = active->output(0);
 
     const bool dims_ok =
         input->dims->size == 4 &&
@@ -253,7 +349,7 @@ bool Model::setupInterpreter()
     input_ = input;
     output_ = output;
     outputCount_ = count;
-    interp_ = interp;   // set last: ready() is true only once all checks passed
+    interp_ = active;   // set last: ready() is true only once all checks passed
     return true;
 }
 

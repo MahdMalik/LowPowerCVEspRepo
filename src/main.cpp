@@ -118,6 +118,11 @@ extern "C" void app_main(void)
 {
     s_led.init();
 
+    // Before Wi-Fi and the camera split up the internal heap.
+    if (ENABLE_INFERENCE && INFERENCE_IN_SRAM) {
+        s_model.reserveSram(INFERENCE_SRAM_RESERVE);
+    }
+
     // Check PSRAM
     size_t psram_total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
     size_t psram_free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);

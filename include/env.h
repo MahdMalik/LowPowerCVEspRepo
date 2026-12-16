@@ -10,6 +10,22 @@
 // current draw, so turn this off for clean power measurements.
 #define ENABLE_WIFI          1
 
+// Activation tensors in internal SRAM instead of PSRAM (faster: no PSRAM
+// cache misses). Wi-Fi, the camera and task stacks split the internal heap
+// into pieces, so app_main reserves one INFERENCE_SRAM_RESERVE block first,
+// before any of them start. The model is then planned in PSRAM; if its
+// activations (the "activations X KB" log line) fit in the reserved block and
+// INFERENCE_SRAM_HEADROOM bytes of internal RAM stay free, the interpreter is
+// rebuilt with a split arena: activations in that SRAM block (the unused
+// tail is given back), persistent data in PSRAM. Otherwise everything stays
+// in PSRAM and the log says why. Wi-Fi/LWIP buffers go to PSRAM through
+// menuconfig (CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP). Latency and energy differ
+// between the two placements: the result message says which one a run used
+// ("arena": "sram" or "psram").
+#define INFERENCE_IN_SRAM       1
+#define INFERENCE_SRAM_RESERVE  (136 * 1024)
+#define INFERENCE_SRAM_HEADROOM (48 * 1024)
+
 // Core assignment (ESP32-S3 has two). Core 1 runs only the Model's inference
 // worker (Invoke()). Everything else stays on core 0: the frame loop
 // (capture + preprocess, then waits on the worker), power sampler, LED task,

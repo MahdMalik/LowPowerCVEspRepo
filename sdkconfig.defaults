@@ -8,3 +8,6 @@ CONFIG_HTTPD_WS_POST_HANDSHAKE_CB_SUPPORT=y
 # Keep Wi-Fi and the network stack on core 0; core 1 is for inference only
 CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_0=y
 CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y
+# Wi-Fi and LWIP buffers in PSRAM, so internal SRAM is free for the tensor
+# arena (INFERENCE_IN_SRAM in include/env.h)
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y

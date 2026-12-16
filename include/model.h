@@ -25,8 +25,8 @@ extern const unsigned int g_model_len;
 // Model settings
 // --------------------------------------------------
 
-#define MODEL_INPUT_W   160
-#define MODEL_INPUT_H   160
+#define MODEL_INPUT_W   96
+#define MODEL_INPUT_H   96
 #define MODEL_INPUT_C   3
 
 // 21 hand landmarks x (x, y)
@@ -101,6 +101,10 @@ public:
     // and checks tensor shapes/types. Blocks until that is done. stack_bytes
     // is the worker's stack (TFLite Micro needs a lot).
     bool init(int core, int priority, uint32_t stack_bytes);
+    // Reserves `bytes` of internal SRAM for the activations (INFERENCE_IN_SRAM).
+    // Call first thing in app_main, before Wi-Fi and the camera split up the
+    // internal heap. init() uses the block or gives it back.
+    void reserveSram(size_t bytes);
     bool ready() const { return interp_ != nullptr; }
 
     // Capture -> preprocess (caller's core) -> Invoke (inference core).
@@ -150,6 +154,8 @@ public:
     // Peak RAM of the model during inference: activations + persistent arena
     // + interpreter/resolver objects. Weights (in flash) are not included.
     size_t peakModelBytes() const { return peakModelBytes_; }
+    // true if the activations ended up in internal SRAM (INFERENCE_IN_SRAM).
+    bool arenaInSram() const { return arenaInSram_; }
 
     // Tensor-level peak from the graph (tensor lifetimes, not the arena
     // planner): the op where the most intermediate tensors are alive at once,
@@ -187,6 +193,9 @@ private:
     size_t activationBytes_ = 0;
     size_t persistentBytes_ = 0;
     size_t peakModelBytes_ = 0;
+    bool arenaInSram_ = false;
+    uint8_t *sramReserve_ = nullptr;
+    size_t sramReserveBytes_ = 0;
     size_t peakTensorBytes_ = 0;
     int peakOp_ = -1;
     int numOps_ = 0;

@@ -10,7 +10,7 @@ idf_component_register(
         "msgpack_lite.cpp"
         "message_handler.cpp"
         "logger.cpp"
-        "160x160_ft_int8_distill.cpp"
+        "96x96_ft_int8_distill.cpp"
     INCLUDE_DIRS "../include"
     REQUIRES
         esp32-camera
@@ -26,18 +26,23 @@ idf_component_register(
         nvs_flash
 )
 
-# Wi-Fi networks to join, read at BUILD time from the website's .env.local so
-# the SSIDs and passwords live in one gitignored file:
+# Wi-Fi networks to join. include/wifi_secrets.h (this repo) wins if it
+# exists. Only without it are they read at BUILD time from the website's
+# .env.local:
 #   WIFI_SSID_1=dubai             WIFI_PASSWORD_1=...
 #   WIFI_SSID_2=RobotNet-Legacy   WIFI_PASSWORD_2=...
 # Override the path with: idf.py -DESP_ENV_FILE=C:/path/to/file build
-# If the file has no WIFI_SSID_* lines, include/wifi_secrets.h is used instead.
 # Values can't contain ';' (CMake treats it as a list separator).
 idf_build_get_property(project_dir PROJECT_DIR)
+set(WIFI_SECRETS_H "${project_dir}/include/wifi_secrets.h")
 if(NOT DEFINED ESP_ENV_FILE)
     set(ESP_ENV_FILE "${project_dir}/../LowPowerCVWebsite/.env.local")
 endif()
-if(EXISTS "${ESP_ENV_FILE}")
+if(EXISTS "${WIFI_SECRETS_H}")
+    # Re-run CMake if the header is deleted, so the .env.local fallback kicks in.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${WIFI_SECRETS_H}")
+    message(STATUS "Wi-Fi networks read from ${WIFI_SECRETS_H}")
+elseif(EXISTS "${ESP_ENV_FILE}")
     # Re-run CMake (and rebuild) whenever the file changes.
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ESP_ENV_FILE}")
     file(STRINGS "${ESP_ENV_FILE}" env_lines)
