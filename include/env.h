@@ -22,7 +22,7 @@
 // menuconfig (CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP). Latency and energy differ
 // between the two placements: the result message says which one a run used
 // ("arena": "sram" or "psram").
-#define INFERENCE_IN_SRAM       1
+#define INFERENCE_IN_SRAM       0
 #define INFERENCE_SRAM_RESERVE  (136 * 1024)
 #define INFERENCE_SRAM_HEADROOM (48 * 1024)
 

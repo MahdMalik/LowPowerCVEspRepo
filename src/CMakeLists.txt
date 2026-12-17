@@ -10,7 +10,7 @@ idf_component_register(
         "msgpack_lite.cpp"
         "message_handler.cpp"
         "logger.cpp"
-        "96x96_ft_int8_distill.cpp"
+        "96x96_ft_p50_ft_int8_distill.cpp"
     INCLUDE_DIRS "../include"
     REQUIRES
         esp32-camera

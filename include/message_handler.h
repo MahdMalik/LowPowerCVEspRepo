@@ -101,7 +101,7 @@ static_assert(MODEL_INPUT_W == MODEL_INPUT_H, "the protocol sends square images 
 // sleep on the inference core + result sent), then START/FINAL_IDLE_END.
 // Each takes about as long as a real inference (~2.7 s), so 15 is ~40 s:
 // the website's wait for START/FINAL_IDLE_END must be longer than that.
-#define IDLE_BASELINE_SAMPLES  15
+#define IDLE_BASELINE_SAMPLES  3
 
 // Waits for requests from the website and answers them. One method per
 // request type; add a case to waitAndHandle() and a handleX() for each new
